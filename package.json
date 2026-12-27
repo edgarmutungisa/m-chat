@@ -16,7 +16,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:e2e": "node tests/e2e.mjs",
-    "relay": "node server/local-relay.js"
+    "relay": "node server/local-relay.js",
+    "publish:pages": "node scripts/publish.mjs"
   },
   "dependencies": {
     "@fontsource-variable/figtree": "^6.0.0",

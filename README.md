@@ -137,7 +137,7 @@ Browser tests drive an installed Chrome. Set `CHROME` to its path, build, then r
 
 Every push to `main` tests, builds and deploys to GitHub Pages through `.github/workflows/deploy.yml`. The base path follows the repository name, so forks work once *Settings > Pages > Source* is set to *GitHub Actions*.
 
-https://m-chat.pages.dev is published separately to Cloudflare Pages. Build with `BASE_PATH=/` and `VITE_SERVER_URL` set, then run `npx wrangler pages deploy dist --project-name m-chat --branch main`.
+https://m-chat.pages.dev is published separately to Cloudflare Pages. Run `npm run publish:pages`, which builds it, checks the build and uploads it.
 
 ## Author
 
