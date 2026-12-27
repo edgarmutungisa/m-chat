@@ -2,6 +2,7 @@
   "name": "m-chat",
   "version": "1.0.0",
   "description": "Hybrid online + offline-first chat and mail PWA with serverless QR pairing",
+  "author": "Edgar Mutungisa (https://github.com/edgarmutungisa)",
   "license": "MIT",
   "private": true,
   "type": "module",

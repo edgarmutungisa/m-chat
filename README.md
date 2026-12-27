@@ -99,6 +99,10 @@ Browser tests drive an installed Chrome. Set `CHROME` to its path, build, then r
 
 Every push to `main` tests, builds and deploys to GitHub Pages through `.github/workflows/deploy.yml`. The base path follows the repository name, so forks work once *Settings > Pages > Source* is set to *GitHub Actions*.
 
+## Author
+
+Built by [Edgar Mutungisa](https://github.com/edgarmutungisa).
+
 ## License
 
 MIT

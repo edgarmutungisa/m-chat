@@ -5,4 +5,3 @@ dist
 server/.cert
 .DS_Store
 *.log
-.claude
