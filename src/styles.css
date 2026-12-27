@@ -1,0 +1,98 @@
+@import 'tailwindcss';
+
+:root {
+  color-scheme: light;
+  --bg: #edf1f4;
+  --panel: #ffffff;
+  --sunk: #f4f7f9;
+  --ink: #14304a;
+  --muted: #566a7b;
+  --line: #d9e2e8;
+  --brand: #14304a;
+  --on-brand: #f6f9fb;
+  --accent: #f2a71b;
+  --mine: #fdebc3;
+  --theirs: #ffffff;
+  --read: #0b74d1;
+  --danger: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #0b1824;
+    --panel: #112537;
+    --sunk: #0d1e2d;
+    --ink: #e8eff4;
+    --muted: #9db0bf;
+    --line: #213a4f;
+    --brand: #0a1520;
+    --on-brand: #f0f5f8;
+    --accent: #f5b43c;
+    --mine: #4a3a14;
+    --theirs: #18324a;
+    --read: #62b4ff;
+    --danger: #ff8a80;
+  }
+}
+
+@theme inline {
+  --font-sans: 'Figtree Variable', system-ui, sans-serif;
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-sunk: var(--sunk);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-brand: var(--brand);
+  --color-on-brand: var(--on-brand);
+  --color-accent: var(--accent);
+  --color-mine: var(--mine);
+  --color-theirs: var(--theirs);
+  --color-read: var(--read);
+  --color-danger: var(--danger);
+}
+
+@layer base {
+  html, body, #root { height: 100%; }
+  body {
+    @apply bg-bg text-ink font-sans antialiased;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  button, summary, label { cursor: pointer; }
+  button:disabled { cursor: not-allowed; opacity: 0.5; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  /* iOS zooms the page when a focused field is smaller than 16px. */
+  input, textarea, select, [contenteditable] { font-size: 16px; }
+}
+
+@layer components {
+  .field {
+    @apply w-full rounded-xl border border-line bg-panel px-3.5 py-2.5 text-ink placeholder:text-muted;
+  }
+  .btn, .btn-main, .btn-soft {
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-xl px-4 font-semibold transition-colors;
+  }
+  .btn-main { @apply bg-accent text-[#14304a] hover:brightness-95; }
+  .btn-soft { @apply border border-line bg-panel text-ink hover:bg-sunk; }
+  .icon-btn {
+    @apply inline-flex size-11 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-current/10;
+  }
+  .row { @apply flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-sunk; }
+  .mail-body ul { @apply list-disc pl-6; }
+  .mail-body ol { @apply list-decimal pl-6; }
+  .mail-body a { @apply text-read underline; }
+  .mail-body blockquote { @apply border-l-2 border-line pl-3 text-muted; }
+  .mail-body p, .mail-body div { min-height: 1.4em; }
+}
+
+dialog {
+  margin: auto;
+  max-height: 100dvh;
+}
+dialog::backdrop { background: rgb(8 20 32 / 0.55); }
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+  .rise { animation: rise 0.18s ease-out; }
+}

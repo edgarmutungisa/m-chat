@@ -1,0 +1,165 @@
+import 'fake-indexeddb/auto';
+import { beforeEach, describe, expect, it } from 'vitest';
+import * as Y from 'yjs';
+import { decodePairing, encodePairing } from '../src/core/sdp';
+import { Session, type Link } from '../src/core/session';
+import { statusOf, Store } from '../src/core/store';
+import { random } from '../src/lib/bytes';
+import { createIdentity, dmId, mailDocId, sign, type Identity } from '../src/lib/crypto';
+import { db } from '../src/lib/db';
+import type { Body, Person } from '../src/lib/types';
+
+const person = (id: string, name = 'P'): Person => ({ id, name, handle: name.toLowerCase(), team: '' });
+
+describe('pairing codes', () => {
+  const sdp = [
+    'a=ice-ufrag:aB3+', 'a=ice-pwd:abcdefghijklmnopqrstuv/+',
+    'a=fingerprint:sha-256 ' + Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0').toUpperCase()).join(':'),
+    'a=candidate:1 1 udp 2113937151 192.168.43.1 54321 typ host generation 0',
+    'a=candidate:2 1 udp 2113937151 0b1c2d3e-1111-4222-8333-444455556666.local 5000 typ host',
+    'a=candidate:3 1 udp 2113937151 2001:db8::7 6000 typ host',
+    'a=candidate:4 1 tcp 1518280447 192.168.43.1 9 typ host tcptype active', '',
+  ].join('\r\n');
+  const id = createIdentity().id;
+
+  it('keep every address and stay small enough for an easy QR code', () => {
+    const code = encodePairing({ type: 'offer', tag: 'deadbeef', id, sdp });
+    expect(code.length).toBeLessThan(260);
+    const back = decodePairing(code);
+    expect(back).toMatchObject({ type: 'offer', tag: 'deadbeef', id });
+    expect(back.sdp).toContain('192.168.43.1 54321');
+    expect(back.sdp).toContain('0b1c2d3e-1111-4222-8333-444455556666.local 5000');
+    expect(back.sdp).toContain('2001:0db8:0000:0000:0000:0000:0000:0007 6000');
+    expect(back.sdp).toContain('a=ice-ufrag:aB3+');
+    expect(back.sdp).not.toContain('tcptype');
+  });
+  it('explain a missing network and reject damaged codes', () => {
+    expect(() => encodePairing({ type: 'offer', tag: 'deadbeef', id, sdp: sdp.replace(/a=candidate.*\r\n/g, '') })).toThrow('NO_NETWORK');
+    expect(() => decodePairing('hello')).toThrow();
+    expect(() => decodePairing(encodePairing({ type: 'offer', tag: 'deadbeef', id, sdp }).slice(0, 60))).toThrow();
+  });
+});
+
+function wire(): [Link, Link, Uint8Array[]] {
+  const seen: Uint8Array[] = [];
+  const make = (): Link => ({ kind: 'lan', reliable: true, send: () => {}, buffered: () => 0, close: () => {} });
+  const a = make();
+  const b = make();
+  a.send = (d) => (seen.push(d), queueMicrotask(() => b.onData?.(d)));
+  b.send = (d) => (seen.push(d), queueMicrotask(() => a.onData?.(d)));
+  return [a, b, seen];
+}
+const wait = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+
+describe('encrypted sessions', () => {
+  it('authenticate both sides, carry large messages intact and let text overtake files', async () => {
+    const [la, lb, seen] = wire();
+    const [ia, ib] = [createIdentity(), createIdentity()];
+    const a = new Session(la, ia, ib.id, () => ({ name: 'Secret Name' }));
+    const b = new Session(lb, ib, undefined, () => ({ name: 'B' }));
+    const got: [string, Uint8Array][] = [];
+    b.onMessage = (h, body) => void got.push([h.t, body.slice()]);
+    a.onMessage = () => {};
+    await wait();
+    expect([a.ready, b.ready, a.peerId, b.peerId]).toEqual([true, true, ib.id, ia.id]);
+    const file = new Uint8Array(400_000).map((_, i) => i * 7);
+    void a.send({ t: 'blob' }, file, true);
+    await a.send({ t: 'text' });
+    await wait(200);
+    expect(got.map((g) => g[0])).toEqual(['profile', 'text', 'blob']);
+    expect(got[2][1]).toEqual(file);
+    expect(seen.some((f) => new TextDecoder().decode(f).includes('Secret Name'))).toBe(false);
+  });
+
+  it('refuse someone who only knows another person’s public id', async () => {
+    const [la, lb] = wire();
+    const victim = createIdentity();
+    const me = createIdentity();
+    const impostor: Identity = { id: victim.id, secret: random(32) };
+    const a = new Session(la, me, victim.id, () => ({}));
+    new Session(lb, impostor, undefined, () => ({}));
+    await wait();
+    expect(a.ready).toBe(false);
+  });
+});
+
+describe('store', () => {
+  const me = createIdentity();
+  const peer = createIdentity();
+  let store: Store;
+  beforeEach(async () => {
+    await Promise.all(db.tables.map((t) => t.clear()));
+    store = new Store(me, person(me.id, 'Me'));
+  });
+  const incoming = (doc: string, by: Identity, text: string, signer = by) => {
+    const body: Body = { id: crypto.randomUUID(), doc, by: by.id, ts: Date.now(), kind: 'chat', text, att: [] };
+    const json = JSON.stringify(body);
+    return [body.id, [json, sign(signer, json)]] as const;
+  };
+
+  it('queues offline messages, and never duplicates one that arrives twice', async () => {
+    const id = await store.ensureDm(person(peer.id));
+    await store.sendChat(id, 'hello');
+    expect(await db.outbox.count()).toBe(1);
+    expect((await db.messages.toArray())[0].status).toBe(0);
+
+    const other = new Y.Doc();
+    const full = (await store.diff(id, new Uint8Array()))!;
+    Y.applyUpdate(other, full);
+    Y.applyUpdate(other, full);
+    expect(other.getMap('m').size).toBe(1);
+
+    const msg = (await db.messages.toArray())[0].id;
+    other.getMap('r').set(`${msg}|${peer.id}`, 1);
+    const back = Y.encodeStateAsUpdate(other);
+    await store.applyRemote(id, back, person(peer.id));
+    await store.applyRemote(id, back, person(peer.id));
+    expect(await db.messages.count()).toBe(1);
+    expect((await db.messages.toArray())[0].status).toBe(2);
+    expect(await db.outbox.count()).toBe(0);
+  });
+
+  it('survives a restart with the outbox intact', async () => {
+    const id = await store.ensureDm(person(peer.id));
+    await store.sendChat(id, 'saved');
+    const again = new Store(me, person(me.id));
+    const d = new Y.Doc();
+    Y.applyUpdate(d, (await again.diff(id, new Uint8Array()))!);
+    expect(d.getMap('m').size).toBe(1);
+    expect(await db.outbox.count()).toBe(1);
+  });
+
+  it('drops forged messages and conversations it does not belong to', async () => {
+    const id = dmId(me.id, peer.id);
+    const d = new Y.Doc();
+    const [good, goodV] = incoming(id, peer, 'real');
+    const [bad, badV] = incoming(id, me, 'forged', peer);
+    d.getMap('m').set(good, goodV);
+    d.getMap('m').set(bad, badV);
+    await store.applyRemote(id, Y.encodeStateAsUpdate(d), person(peer.id));
+    expect((await db.messages.toArray()).map((m) => m.text)).toEqual(['real']);
+
+    const stranger = createIdentity();
+    const g = new Y.Doc();
+    g.getMap('u').set(peer.id, ['P', 'p', '']);
+    g.getMap('u').set(stranger.id, ['S', 's', '']);
+    expect(await store.applyRemote('grp:not-my-group', Y.encodeStateAsUpdate(g), person(peer.id))).toBe(false);
+    expect(await db.convs.get('grp:not-my-group')).toBeUndefined();
+  });
+
+  it('keeps a narrower mail reply away from people left off it', async () => {
+    const third = createIdentity();
+    const [p, t] = [person(peer.id, 'P'), person(third.id, 'T')];
+    const tid = await store.sendMail({ to: [p, t], cc: [], subj: 'Plan', html: 'x', text: 'x', att: [] });
+    await store.sendMail({ to: [p], cc: [], subj: 'Re: Plan', html: 'y', text: 'y', att: [], tid });
+    expect(await db.messages.where('tid').equals(tid).count()).toBe(2);
+    expect(await store.isShared(mailDocId(tid, [me.id, peer.id]), third.id)).toBe(false);
+    expect(await store.isShared(mailDocId(tid, [me.id, peer.id, third.id]), third.id)).toBe(true);
+  });
+
+  it('only reports read when everyone has read', () => {
+    expect(statusOf(1, ['a', 'b'], { a: 2 })).toBe(1);
+    expect(statusOf(1, ['a', 'b'], { a: 2, b: 1 })).toBe(2);
+    expect(statusOf(1, ['a', 'b'], { a: 2, b: 2 })).toBe(3);
+  });
+});

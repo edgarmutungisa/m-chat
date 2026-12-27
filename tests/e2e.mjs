@@ -1,0 +1,321 @@
+/*
+ * Browser tests with real peers.   npm run build, then:
+ *   CHROME="/path/to/chrome" node tests/e2e.mjs [hotspot|online|relay|pwa]
+ * SHOTS=<folder> saves screenshots. URL=<address> tests a deployed copy.
+ */
+import { spawn } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import puppeteer from 'puppeteer-core';
+import { preview } from 'vite';
+
+const which = process.argv[2] ?? 'hotspot';
+const port = { hotspot: 4181, online: 4182, relay: 4183, pwa: 4184 }[which];
+const shots = process.env.SHOTS;
+if (shots) mkdirSync(shots, { recursive: true });
+let server = process.env.URL ? undefined : await preview({ preview: { port, strictPort: true }, logLevel: 'error' });
+const URL_ = process.env.URL ?? `http://localhost:${port}/m-chat/`;
+const offlineWorld = which !== 'online' && !process.env.URL;
+
+const browser = await puppeteer.launch({
+  executablePath: process.env.CHROME,
+  acceptInsecureCerts: true,
+  args: [
+    '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required',
+    // Every hostname except this machine fails, so nothing can quietly lean on the internet.
+    ...(offlineWorld ? ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'] : []),
+  ],
+});
+let n = 0;
+const ok = (name, pass, extra = '') => {
+  console.log(`${pass ? 'PASS' : 'FAIL'}  ${name}${extra ? '  ' + extra : ''}`);
+  if (!pass) process.exitCode = 1;
+};
+const until = async (name, page, fn, ...args) => {
+  const t = Date.now();
+  try {
+    await page.waitForFunction(fn, { timeout: 25_000, polling: 100 }, ...args);
+    ok(name, true, `${((Date.now() - t) / 1000).toFixed(1)}s`);
+  } catch {
+    ok(name, false, JSON.stringify(await page.evaluate(() => document.body.innerText.slice(0, 400))));
+    if (shots) await page.screenshot({ path: `${shots}/fail-${which}-${++n}.png` });
+    throw new Error('stopped at: ' + name);
+  }
+};
+const shot = async (page, name) => shots && (await page.screenshot({ path: `${shots}/${name}.png` }));
+const press = (page, text) =>
+  page.evaluate((t) => {
+    const all = [...document.querySelectorAll('button, a')].filter((b) => b.offsetParent || b.closest('dialog'));
+    const b = all.find((x) => (x.getAttribute('aria-label') ?? '') === t) ?? all.find((x) => x.innerText.trim().startsWith(t));
+    if (!b) throw new Error('no button: ' + t);
+    b.click();
+  }, text);
+const has = (t) => document.body.innerText.includes(t);
+const statusHas = (t) => document.querySelector('[data-testid=status]')?.innerText.includes(t);
+
+async function person(name, { url = URL_, width = 390, height = 844 } = {}) {
+  const ctx = await browser.createBrowserContext();
+  const page = await ctx.newPage();
+  page.on('pageerror', (e) => ok(`${name}: no page error`, false, e.message));
+  await page.setViewport({ width, height, deviceScaleFactor: 1, isMobile: width < 700, hasTouch: width < 700 });
+  // The camera shows whatever QR code the test holds in front of it.
+  await page.evaluateOnNewDocument(() => {
+    const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (c) => {
+      const s = await real(c);
+      if (!c.video) return s;
+      const cv = Object.assign(document.createElement('canvas'), { width: 720, height: 1280 });
+      const g = cv.getContext('2d');
+      const timer = setInterval(() => {
+        g.fillStyle = '#777';
+        g.fillRect(0, 0, 720, 1280);
+        if (window.__qr) g.drawImage(window.__qr, 110, 390, 500, 500);
+      }, 60);
+      const out = cv.captureStream(15);
+      const track = out.getVideoTracks()[0];
+      const stop = track.stop.bind(track);
+      track.stop = () => (clearInterval(timer), s.getTracks().forEach((t) => t.stop()), stop());
+      return out;
+    };
+  });
+  await page.goto(url);
+  await page.waitForSelector('form input');
+  if (name === 'Amina') await shot(page, '1-welcome');
+  const [a, b, c] = await page.$$('form input');
+  await a.type(name);
+  await b.type(name.toLowerCase());
+  await c.type('Field team');
+  await press(page, 'Start messaging');
+  await page.waitForSelector('[data-testid=status]');
+  return page;
+}
+const showQr = async (from, to) => {
+  const data = await from.evaluate(() => document.querySelector('dialog canvas').toDataURL());
+  await to.evaluate(async (d) => {
+    const i = new Image();
+    i.src = d;
+    await i.decode();
+    window.__qr = i;
+  }, data);
+};
+const say = async (page, text) => {
+  await page.type('textarea', text);
+  await press(page, 'Send');
+};
+const go = (page, h) => page.evaluate((x) => (location.hash = x), h);
+const lastStatus = (page) => page.evaluate(() => [...document.querySelectorAll('[data-status]')].at(-1)?.dataset.status);
+
+async function pair(a, b, delay = 0) {
+  await a.click('[data-testid=status]');
+  await press(a, 'Show my code');
+  await a.waitForSelector('[data-testid=pair-code]');
+  await b.click('[data-testid=status]');
+  await press(b, 'Scan their code');
+  await showQr(a, b);
+  await b.waitForSelector('[data-testid=pair-code]', { timeout: 15_000 });
+  await shot(b, '3-reply-code');
+  const len = await a.evaluate(() => document.querySelector('[data-testid=pair-code]').dataset.code.length);
+  ok('B read A’s QR code through the camera', true, `${len} characters`);
+  await new Promise((r) => setTimeout(r, delay));
+  await showQr(b, a);
+  await press(a, 'Scan their reply');
+  await until('A read B’s reply and both connected', a, () => !!document.querySelector('[data-testid=paired]'));
+  await until('B sees the connection too', b, () => !!document.querySelector('[data-testid=paired]'));
+}
+
+async function hotspot() {
+  const [a, b] = await Promise.all([person('Amina'), person('Brian')]);
+  await until('starts in Airplane Mode', a, statusHas, '✈️ Airplane Mode – Saved Locally (0 Queued)');
+  await pair(a, b, 25_000); // people are slow with a second scan, so the reply waits
+  await until('status shows the hotspot peer', a, statusHas, '🟡 Offline – Local Hotspot P2P (1 Peer Connected)');
+  await press(a, 'Open chat');
+  await a.waitForSelector('textarea');
+  await say(a, 'No data, no problem');
+  await until('delivered (double check)', a, () => +[...document.querySelectorAll('[data-status]')].at(-1)?.dataset.status >= 2);
+  await press(b, 'Open chat');
+  await until('B sees the message', b, has, 'No data, no problem');
+  await until('read (blue check)', a, () => [...document.querySelectorAll('[data-status]')].at(-1)?.dataset.status === '3');
+
+  await b.evaluate(() => document.querySelector('[aria-label="React or reply"]').click());
+  await b.waitForSelector('[aria-label="React 👍"]');
+  await press(b, 'React 👍');
+  await until('reaction reaches A', a, () => !!document.querySelector('[aria-label^="👍 from"]'));
+
+  await b.evaluate(() => document.querySelector('[aria-label="React or reply"]').click());
+  await b.waitForSelector('[aria-label="Reply"]');
+  await press(b, 'Reply');
+  await say(b, 'Replying over the hotspot');
+  await until('reply arrives with its quote', a, () => document.body.innerText.includes('Replying over the hotspot') && document.body.innerText.split('No data, no problem').length > 2);
+
+  await press(a, 'Record a voice note');
+  await a.waitForSelector('[aria-label="Send voice note"]');
+  await new Promise((r) => setTimeout(r, 1500));
+  await press(a, 'Send voice note');
+  await until('voice note arrives and is playable', b, () => document.querySelector('audio')?.readyState >= 1);
+
+  await a.evaluate(async () => {
+    const c = Object.assign(document.createElement('canvas'), { width: 2400, height: 1600 });
+    const g = c.getContext('2d');
+    // Grain like a real photo's. Flat artwork is smaller as PNG and is rightly left alone.
+    const px = g.createImageData(2400, 1600);
+    for (let i = 0; i < px.data.length; i++) px.data[i] = i % 4 === 3 ? 255 : 90 + ((i / 9600) % 100) + Math.random() * 30;
+    g.putImageData(px, 0, 0);
+    const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
+    const dt = new DataTransfer();
+    dt.items.add(new File([blob], 'site.png', { type: 'image/png' }));
+    dt.items.add(new File([new Uint8Array(3e6).map((_, i) => i * 31)], 'report.pdf', { type: 'application/pdf' }));
+    const input = document.querySelector('input[type=file]');
+    input.files = dt.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await a.waitForSelector('[aria-label="Send"]');
+  await press(a, 'Send');
+  await until('photo arrives at all', b, () => !!document.querySelector('img[alt^="site."]'));
+  await until('photo arrives compressed to 1600px', b, () => document.querySelector('img[alt="site.jpg"]')?.naturalWidth === 1600);
+  await until('3 MB file arrives', b, () => !!document.querySelector('a[download="report.pdf"]'));
+  await shot(b, '4-chat');
+
+  await go(a, '#/mail');
+  await press(a, 'Write');
+  await a.waitForSelector('[aria-label="To"]');
+  await a.type('[aria-label="To"]', 'Bri');
+  await a.waitForFunction(() => document.querySelector('dialog ul button'));
+  await a.evaluate(() => document.querySelector('dialog ul button').click());
+  await a.type('[aria-label="Subject"]', 'Site visit on Friday');
+  await a.type('[aria-label="Message body"]', 'Please bring the forms.');
+  await a.evaluate(() => document.querySelector('dialog form').requestSubmit());
+  await go(b, '#/mail');
+  await until('mail reaches B’s inbox', b, has, 'Site visit on Friday');
+  await b.evaluate(() => [...document.querySelectorAll('button')].find((x) => x.innerText.includes('Site visit')).click());
+  await until('mail opens', b, has, 'Please bring the forms.');
+  await b.evaluate(() => [...document.querySelectorAll('details label')].find((x) => x.textContent.includes('Urgent')).click());
+  await shot(b, '5-mail');
+  await press(a, 'Sent');
+  await until('A’s copy is in Sent and marked read', a, () => document.querySelector('[data-status]')?.dataset.status === '3');
+
+  // Drop the link, write on both sides, pair again.
+  await b.reload();
+  await until('A notices the lost link', a, statusHas, '✈️ Airplane Mode');
+  await go(a, '#/chats');
+  await a.evaluate(() => document.querySelector('section .row').click());
+  await a.waitForSelector('textarea');
+  await say(a, 'Written with the radios off');
+  await until('the message is queued', a, statusHas, '(1 Queued)');
+  ok('it shows a clock', (await lastStatus(a)) === '0');
+  await a.reload();
+  await until('the queue survives closing the app', a, statusHas, '(1 Queued)');
+  await shot(a, '6-queued');
+  await pair(a, b);
+  await until('the outbox empties by itself', a, statusHas, '(1 Peer Connected)');
+  await press(b, 'Open chat');
+  await until('B gets the queued message', b, has, 'Written with the radios off');
+  ok('exactly once', (await b.evaluate(() => document.querySelector('[data-testid=messages]').innerText.split('Written with the radios off').length - 1)) === 1);
+}
+
+async function online() {
+  const a = await person('Amina', { width: 1200, height: 800 });
+  await until('goes online', a, statusHas, '🟢 Online (Global Sync Active)');
+  await go(a, '#/people');
+  await a.waitForSelector('[data-testid=invite]');
+  const link = await a.$eval('[data-testid=invite]', (e) => e.dataset.link);
+  const b = await person('Brian', { url: link });
+  const c = await person('Chen', { url: link });
+  await until('opening the invite leads straight to the chat', b, () => !!document.querySelector('textarea'));
+  await until('A gains both contacts', a, () => document.body.innerText.includes('Brian') && document.body.innerText.includes('Chen'));
+  await say(b, 'Hello from the invite');
+  await until('B’s message is delivered over the internet', b, () => +document.querySelector('[data-status]')?.dataset.status >= 2);
+
+  await go(a, '#/chats');
+  await until('A sees it in the list', a, has, 'Hello from the invite');
+  await press(a, 'New group');
+  await a.waitForSelector('dialog input');
+  await a.type('dialog input', 'Survey crew');
+  for (const who of ['Brian', 'Chen']) {
+    await a.type('[aria-label="Add people"]:not(button)', who);
+    await a.waitForFunction((w) => [...document.querySelectorAll('dialog ul button')].some((x) => x.innerText.includes(w)), {}, who);
+    await a.evaluate((w) => [...document.querySelectorAll('dialog ul button')].find((x) => x.innerText.includes(w)).click(), who);
+  }
+  await press(a, 'Create group');
+  await a.waitForSelector('textarea');
+  await say(a, 'Welcome to the crew');
+  for (const [p, name] of [[b, 'Brian'], [c, 'Chen']]) {
+    await go(p, '#/chats');
+    await until(`${name} is in the group`, p, has, 'Survey crew');
+    await p.evaluate(() => [...document.querySelectorAll('section .row')].find((x) => x.innerText.includes('Survey crew')).click());
+    await until(`${name} reads the group message`, p, has, 'Welcome to the crew');
+  }
+  await until('group message shows read by everyone', a, () => [...document.querySelectorAll('[data-status]')].at(-1)?.dataset.status === '3');
+  await say(c, 'Glad to be here');
+  await until('B gets Chen’s message, though they never exchanged invites', b, has, 'Glad to be here');
+  await shot(a, '7-desktop');
+}
+
+async function relay() {
+  const p = spawn(process.execPath, ['server/local-relay.js'], { env: { ...process.env, PORT: '8455' }, stdio: ['ignore', 'pipe', 'inherit'] });
+  try {
+    await new Promise((r) => p.stdout.once('data', r));
+    const [a, b] = await Promise.all([person('Amina'), person('Brian')]);
+    for (const x of [a, b]) {
+      await go(x, '#/people');
+      await x.waitForSelector('[aria-label="Settings"]');
+      await press(x, 'Settings');
+      await x.waitForSelector('dialog input[inputmode=url]');
+      await x.type('dialog input[inputmode=url]', 'wss://localhost:8455');
+      await x.evaluate(() => document.querySelector('dialog form').requestSubmit());
+    }
+    await until('both find each other through the relay', a, () => document.body.innerText.includes('Connected through the office relay'));
+    await until('status counts the relay peer', a, statusHas, '🟡 Offline – Local Hotspot P2P (1 Peer Connected)');
+    await a.evaluate(() => [...document.querySelectorAll('button.row')].find((x) => x.innerText.includes('Brian')).click());
+    await a.waitForSelector('textarea');
+    await say(a, 'Over the office Wi-Fi');
+    await go(b, '#/chats');
+    await until('message arrives', b, has, 'Over the office Wi-Fi');
+    await until('and is delivered', a, () => +document.querySelector('[data-status]')?.dataset.status >= 2);
+  } finally {
+    p.kill();
+  }
+}
+
+async function pwa() {
+  const a = await person('Amina');
+  const m = await a.evaluate(async () => {
+    const href = document.querySelector('link[rel=manifest]').href;
+    const j = await (await fetch(href)).json();
+    const icons = await Promise.all(j.icons.map(async (i) => (await fetch(new URL(i.src, href))).ok));
+    return { file: href.split('/').pop(), start: j.start_url, icons, purposes: j.icons.map((i) => i.sizes + ' ' + i.purpose) };
+  });
+  ok('manifest.json and every icon load', m.file === 'manifest.json' && m.icons.every(Boolean), JSON.stringify(m.purposes));
+  await until('service worker takes control', a, () => !!navigator.serviceWorker.controller);
+  await a.evaluate(() => navigator.serviceWorker.ready);
+  const off = [];
+  a.on('request', (r) => {
+    const h = new URL(r.url()).hostname;
+    if (!['localhost', '0.peerjs.com', new URL(URL_).hostname, ''].includes(h)) off.push(r.url());
+  });
+  await a.reload();
+  await a.waitForSelector('[data-testid=status]');
+  ok('loads nothing from third-party sites', !off.length, off.join(' '));
+  if (server) {
+    await server.close();
+    server = undefined;
+  }
+  await a.setOfflineMode(true);
+  await a.reload();
+  await until('opens with the network off', a, statusHas, '✈️ Airplane Mode');
+  const font = await a.evaluate(async () => {
+    const got = await document.fonts.load('16px "Figtree Variable"', 'Chats').catch((e) => String(e));
+    return Array.isArray(got) ? got.map((f) => f.status).join() : got;
+  });
+  ok('bundled font loads offline', font === 'loaded', font);
+  ok('identity is still there', await a.evaluate(() => !document.querySelector('input[autocomplete=name]')));
+}
+
+try {
+  await { hotspot, online, relay, pwa }[which]();
+} catch (e) {
+  console.log('STOP ', e.message);
+  process.exitCode = 1;
+} finally {
+  await browser.close();
+  await server?.close();
+}
+process.exit();
