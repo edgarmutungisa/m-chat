@@ -5,7 +5,7 @@
   "workers_dev": true,
   "vars": {
     // Websites allowed to use this server, separated by commas.
-    "ORIGINS": "https://edgarmutungisa.github.io",
+    "ORIGINS": "https://m-chat.pages.dev, https://edgarmutungisa.github.io",
     // New accounts are refused beyond this, which keeps usage inside the free plan.
     "MAX_ACCOUNTS": "200"
   },

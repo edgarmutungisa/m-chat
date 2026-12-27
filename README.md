@@ -2,7 +2,9 @@
 
 Chat and mail in one installable app that keeps working without internet. Two phones can pair over a hotspot with QR codes, using no server and no mobile data.
 
-**Live demo: https://edgarmutungisa.github.io/m-chat/**
+**Open M Chat: https://m-chat.pages.dev**
+
+The earlier address, https://edgarmutungisa.github.io/m-chat/, still works. Browsers keep chats separately for each address, so to move, open the new one and choose *I already have an account*.
 
 ## Get started in 3 steps
 
@@ -134,6 +136,8 @@ npm run build
 Browser tests drive an installed Chrome. Set `CHROME` to its path, build, then run `node tests/e2e.mjs hotspot` (or `online`, `relay`, `pwa`, `server`). The server test runs the real server code on your computer; the top of `tests/e2e.mjs` says how to build for it. The hotspot test runs with DNS blocked for everything except localhost.
 
 Every push to `main` tests, builds and deploys to GitHub Pages through `.github/workflows/deploy.yml`. The base path follows the repository name, so forks work once *Settings > Pages > Source* is set to *GitHub Actions*.
+
+https://m-chat.pages.dev is published separately to Cloudflare Pages. Build with `BASE_PATH=/` and `VITE_SERVER_URL` set, then run `npx wrangler pages deploy dist --project-name m-chat --branch main`.
 
 ## Author
 
