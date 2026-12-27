@@ -244,7 +244,12 @@ function Compose({ initial, onClose }: { initial: Draft; onClose: () => void }) 
     }
     onClose();
   };
-  const people = async (ids: string[]) => (await db.contacts.bulkGet(ids)).filter(Boolean) as Person[];
+  const people = async (ids: string[]) => {
+    const found = (await db.contacts.bulkGet(ids)).filter(Boolean) as Person[];
+    // Never send to fewer people than the writer chose.
+    if (found.length !== ids.length) throw new Error('missing recipient');
+    return found;
+  };
   const send = async () => {
     setBusy(true);
     try {
@@ -254,6 +259,9 @@ function Compose({ initial, onClose }: { initial: Draft; onClose: () => void }) 
       await db.drafts.delete(d.id);
       toast('Mail is on its way. If you’re offline, it waits in the Outbox.');
       onClose();
+    } catch (e) {
+      console.error('m-chat: mail not sent', e);
+      toast('This mail wasn’t sent. It’s still open, so check the recipients and try again.');
     } finally {
       setBusy(false);
     }

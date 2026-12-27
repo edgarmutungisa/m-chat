@@ -50,11 +50,11 @@ export function Avatar({ name, id, size = 44, live }: { name: string; id: string
 export function PeoplePicker({ value, onChange, label, exclude = [] }: {
   value: string[]; onChange: (v: string[]) => void; label: string; exclude?: string[];
 }) {
-  const contacts = useContacts().filter((c) => !c.blocked && !exclude.includes(c.id));
+  const contacts = useContacts();
   const [q, setQ] = useState('');
   const [open, setOpen] = useState(false);
   const chosen = value.map((id) => contacts.find((c) => c.id === id)).filter(Boolean) as Contact[];
-  const hits = contacts.filter((c) => !value.includes(c.id) && `${c.name} ${c.handle} ${c.team}`.toLowerCase().includes(q.toLowerCase()));
+  const hits = contacts.filter((c) => !c.blocked && !exclude.includes(c.id) && !value.includes(c.id) && `${c.name} ${c.handle} ${c.team}`.toLowerCase().includes(q.toLowerCase()));
   return (
     <div className="relative" onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && setOpen(false)}>
       <div className="flex flex-wrap items-center gap-1.5">

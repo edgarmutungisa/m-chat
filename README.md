@@ -38,6 +38,7 @@ Message marks: clock = queued, one check = sent, two checks = delivered, blue ch
 
 - **Mail is between M Chat users.** It has subjects, CC, folders and threads, but it does not send to or receive from Gmail, Outlook or other email addresses.
 - **Both people need the app open at the same moment** for a message to cross. No server holds messages for later, and browsers do not let a closed web app receive. Unsent messages wait in the outbox and go by themselves the next time you connect. In a group, any member who already has a message passes it on.
+- **Sharing a group or mail thread makes you contacts.** That lets members connect directly, even when the person who added them is offline. You can block anyone in People.
 - **A QR pairing lasts while both apps stay open.** After closing the app or losing the hotspot, scan again.
 - **Your data lives only on your device.** Clearing the browser's data erases your messages and your identity. There is no backup or account recovery.
 - **One identity per device.** Using the same profile on two devices is not supported.

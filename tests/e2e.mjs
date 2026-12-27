@@ -247,6 +247,41 @@ async function online() {
   await say(c, 'Glad to be here');
   await until('B gets Chen’s message, though they never exchanged invites', b, has, 'Glad to be here');
   await shot(a, '7-desktop');
+
+  // A mails both, then disappears. B and C must manage without the person who introduced them.
+  await go(a, '#/mail');
+  await press(a, 'Write');
+  await a.waitForSelector('[aria-label="To"]');
+  for (const who of ['Brian', 'Chen']) {
+    await a.type('[aria-label="To"]', who);
+    await a.waitForFunction((w) => [...document.querySelectorAll('dialog ul button')].some((x) => x.innerText.includes(w)), {}, who);
+    await a.evaluate((w) => [...document.querySelectorAll('dialog ul button')].find((x) => x.innerText.includes(w)).click(), who);
+  }
+  await a.type('[aria-label="Subject"]', 'Rota');
+  await a.type('[aria-label="Message body"]', 'Who can do Monday?');
+  await a.evaluate(() => document.querySelector('dialog form').requestSubmit());
+  await go(b, '#/people');
+  await until('B connects directly to Chen', b, () =>
+    [...document.querySelectorAll('button.row')].some((x) => x.innerText.includes('Chen') && x.innerText.includes('Connected online')));
+  for (const p of [b, c]) {
+    await go(p, '#/mail');
+    await until('group mail arrives', p, has, 'Rota');
+  }
+  await a.close();
+  await b.evaluate(() => [...document.querySelectorAll('button.row')].find((x) => x.innerText.includes('Rota')).click());
+  await until('B opens the mail', b, has, 'Who can do Monday?');
+  await press(b, 'Reply all');
+  await b.waitForSelector('dialog [aria-label="Message body"]');
+  ok('Reply all keeps both people', await b.evaluate(() => ['Amina', 'Chen'].every((n) => document.querySelector('dialog [aria-label="Remove ' + n + '"]'))));
+  await b.type('[aria-label="Message body"]', 'Monday is mine');
+  await b.evaluate(() => document.querySelector('dialog form').requestSubmit());
+  await until('Chen gets the reply while A is gone', c, has, 'Monday is mine');
+  await go(c, '#/chats');
+  await c.evaluate(() => [...document.querySelectorAll('section .row')].find((x) => x.innerText.includes('Survey crew')).click());
+  await c.waitForSelector('textarea');
+  await say(c, 'Amina is offline now');
+  await go(b, '#/chats');
+  await until('B gets a group message while A is gone', b, has, 'Amina is offline now');
 }
 
 async function relay() {

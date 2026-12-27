@@ -45,6 +45,7 @@ export class Net {
   }
 
   start(s: Settings) {
+    void this.store.introduceAll();
     this.online.start();
     this.configure(s);
     this.timer = setInterval(() => void this.tick(), TICK);

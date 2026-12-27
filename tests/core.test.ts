@@ -157,6 +157,15 @@ describe('store', () => {
     expect(await store.isShared(mailDocId(tid, [me.id, peer.id, third.id]), third.id)).toBe(true);
   });
 
+  it('introduces members of a shared group to each other, without undoing a block', async () => {
+    const third = createIdentity();
+    await db.contacts.add({ ...person(third.id, 'T'), addedAt: 1, lastSeen: 0, blocked: 1 });
+    const g = new Y.Doc();
+    for (const p of [me, peer, third]) g.getMap('u').set(p.id, ['N', 'n', '']);
+    await store.applyRemote('grp:shared-group', Y.encodeStateAsUpdate(g), person(peer.id));
+    expect((await db.contacts.toArray()).map((c) => [c.id, c.blocked]).sort()).toEqual([[peer.id, 0], [third.id, 1]].sort());
+  });
+
   it('only reports read when everyone has read', () => {
     expect(statusOf(1, ['a', 'b'], { a: 2 })).toBe(1);
     expect(statusOf(1, ['a', 'b'], { a: 2, b: 1 })).toBe(2);

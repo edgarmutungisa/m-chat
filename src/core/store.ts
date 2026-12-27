@@ -125,6 +125,24 @@ export class Store {
       people,
       memberIds: people.map((p) => p.id),
     });
+    await this.introduce(people);
+  }
+
+  /**
+   * People who share a group or a mail thread with me become contacts, so we can
+   * connect directly instead of depending on whoever brought us together.
+   */
+  private async introduce(people: Person[]) {
+    if (!people.some((p) => p.id === this.me.id)) return;
+    for (const p of people) {
+      if (p.id === this.me.id || (await db.contacts.get(p.id))) continue;
+      await db.contacts.add({ ...p, addedAt: Date.now(), lastSeen: 0, blocked: 0 }).catch(() => {});
+    }
+  }
+
+  /** Catches up conversations that were saved before introductions existed. */
+  async introduceAll() {
+    for (const c of await db.convs.where('kind').anyOf('grp', 'mail').toArray()) await this.introduce(c.people);
   }
 
   private async project(id: string, doc: Y.Doc, ids: Set<string>) {
