@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
+import { deleteFiles, noteGiven, orderAgain, savedFiles } from '../src/core/files';
 import { collect, PART, split } from '../src/core/parts';
 import { decodePairing, encodePairing } from '../src/core/sdp';
 import { Session, type Link } from '../src/core/session';
@@ -194,6 +195,33 @@ describe('store', () => {
     await store.applyRemote(id, Y.encodeStateAsUpdate(theirs, await store.stateVector(id)), person(peer.id));
     expect(await store.hasGap(id)).toBe(false);
     expect((await db.messages.toArray()).map((m) => m.text).sort()).toEqual(['first', 'second']);
+  });
+
+  it('deletes files but keeps messages, protects drafts, and flags files others may still need', async () => {
+    // fake-indexeddb cannot store real Blobs, and only the size matters here.
+    const put = (hash: string, size: number) => db.blobs.put({ hash, blob: { size } as Blob });
+    const att = (n: string) => ({ hash: n.repeat(64), name: n + '.jpg', mime: 'image/jpeg', size: 10, kind: 'image' as const });
+    const id = await store.ensureDm(person(peer.id));
+    const [sent, draft, orphan] = [att('a'), att('b'), att('c')];
+    await store.sendChat(id, 'look', [sent]);
+    await store.putDraft({ id: 'd', to: [], cc: [], subj: '', html: '', att: [draft], updatedAt: 1 });
+    await Promise.all([put(sent.hash, 100), put(draft.hash, 20), put(orphan.hash, 3)]);
+
+    let s = await savedFiles();
+    expect(s.total).toBe(123);
+    expect(s.files.map((f) => f.hash).sort()).toEqual([sent.hash, orphan.hash]);
+    expect(s.files.find((f) => f.hash === sent.hash)!.needed).toBe(true);
+    await noteGiven(sent.hash, peer.id);
+    s = await savedFiles();
+    expect(s.files.find((f) => f.hash === sent.hash)!.needed).toBe(false);
+
+    await deleteFiles([sent.hash, draft.hash, orphan.hash]);
+    expect(await db.blobs.toCollection().primaryKeys()).toEqual([draft.hash]);
+    expect(await db.messages.where('doc').equals(id).count()).toBe(1);
+    expect(await db.wants.count()).toBe(0);
+    expect(await orderAgain(sent.hash)).toBe(true);
+    expect(await db.wants.get(sent.hash)).toBeTruthy();
+    expect(await orderAgain(orphan.hash)).toBe(false);
   });
 
   it('survives a restart with the outbox intact', async () => {

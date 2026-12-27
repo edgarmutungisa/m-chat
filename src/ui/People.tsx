@@ -6,6 +6,7 @@ import { Avatar, go, Modal, Qr, useContacts, when } from './bits';
 import { DevicesSection, HandleNotice } from './Devices';
 import { copy } from './Pair';
 import { Scanner } from './Scanner';
+import { StorageSection } from './Storage';
 import { ProfileFields } from './Welcome';
 
 const ROUTE = { hotspot: 'Connected on the hotspot', lan: 'Connected through the office relay', online: 'Connected online', cloud: 'Connected through the cloud relay' };
@@ -160,8 +161,11 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
 
   return (
     <Modal title="Settings" onClose={onClose}>
-      {/* Outside the form: its own scanner has a form that would otherwise save the settings. */}
-      {hasServer && <div className="mb-5 border-b border-line pb-5"><DevicesSection /></div>}
+      {/* Outside the form: these open dialogs whose own forms would otherwise save the settings. */}
+      <div className="mb-5 space-y-5 border-b border-line pb-5">
+        {hasServer && <DevicesSection />}
+        <StorageSection />
+      </div>
       <form className="space-y-4" onSubmit={(e) => (e.preventDefault(), void save())}>
         {!installed && (
           <div className="rounded-xl bg-mine p-3">

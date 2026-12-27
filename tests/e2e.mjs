@@ -187,6 +187,37 @@ async function hotspot() {
   await until('3 MB file arrives', b, () => !!document.querySelector('a[download="report.pdf"]'));
   await shot(b, '4-chat');
 
+  // Free some space on B, then change our mind
+  const back = await b.evaluate(() => location.hash);
+  const storage = async (p) => {
+    await go(p, '#/people');
+    await p.waitForSelector('[aria-label="Settings"]');
+    await press(p, 'Settings');
+    await press(p, 'Space used');
+    await p.waitForSelector('[data-testid=files-total]');
+  };
+  await storage(a);
+  await until('A sees that B has everything A sent', a, () => {
+    const d = [...document.querySelectorAll('dialog')].at(-1);
+    return d.querySelectorAll('li').length === 3 && !d.innerText.includes('may not have it');
+  });
+  await storage(b);
+  await until('storage lists the photo, file and voice note', b, () => [...document.querySelectorAll('dialog')].at(-1).querySelectorAll('li').length === 3);
+  await shot(b, '11-storage');
+  b.once('dialog', (d) => d.accept());
+  await b.evaluate(() => [...document.querySelectorAll('dialog')].at(-1).querySelector('label input[type=checkbox]').click());
+  await press(b, 'Delete 3 files');
+  await until('they are deleted', b, has, 'No photos or files to delete');
+  ok('space is freed', (await b.$eval('[data-testid=files-total]', (e) => e.innerText)).startsWith('0'));
+  await press(b, 'Close');
+  await go(b, back);
+  await until('the messages stay, with the files marked as gone', b, () => document.body.innerText.split('Not on this device').length === 4);
+  await new Promise((r) => setTimeout(r, 6000));
+  ok('they do not come back by themselves', await b.evaluate(() => document.body.innerText.split('Not on this device').length === 4));
+  await shot(b, '12-gone');
+  await b.evaluate(() => [...document.querySelectorAll('button')].filter((x) => x.innerText === 'Get it again').forEach((x) => x.click()));
+  await until('and can be fetched again', b, () => !document.body.innerText.includes('Not on this device') && !!document.querySelector('img[alt="site.jpg"]') && !!document.querySelector('a[download="report.pdf"]'));
+
   await go(a, '#/mail');
   await press(a, 'Write');
   await a.waitForSelector('[aria-label="To"]');
@@ -290,6 +321,7 @@ async function online() {
   await b.evaluate(() => document.querySelector('dialog form').requestSubmit());
   await until('Chen gets the reply while A is gone', c, has, 'Monday is mine');
   await go(c, '#/chats');
+  await c.waitForFunction(() => [...document.querySelectorAll('section .row')].some((x) => x.innerText.includes('Survey crew')));
   await c.evaluate(() => [...document.querySelectorAll('section .row')].find((x) => x.innerText.includes('Survey crew')).click());
   await c.waitForSelector('textarea');
   await say(c, 'Amina is offline now');

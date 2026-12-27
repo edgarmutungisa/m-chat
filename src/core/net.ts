@@ -2,6 +2,7 @@ import { db } from '../lib/db';
 import { isId, slotAddress, type Identity } from '../lib/crypto';
 import { concat, fromUtf8, utf8, type Bytes } from '../lib/bytes';
 import type { Person, Settings } from '../lib/types';
+import { noteGiven } from './files';
 import { Mailbox, type Claim } from './mailbox';
 import { collect, MAX_PARTS, PART, split } from './parts';
 import { Session, type Header, type Link, type LinkKind } from './session';
@@ -280,7 +281,7 @@ export class Net {
         const listed = row && (await db.messages.where('hashes').equals(hash).and((m) => m.doc === doc).count());
         if (!row || !listed) return void s.send({ t: 'none', h: hash });
         const bytes = new Uint8Array(await row.blob.arrayBuffer());
-        void s.send({ t: 'blob', h: hash }, bytes, true).catch(() => {});
+        void s.send({ t: 'blob', h: hash }, bytes, true).then(() => noteGiven(hash, peer)).catch(() => {});
         return;
       }
       case 'blob': {
@@ -461,6 +462,12 @@ export class Net {
       if (s.closed) return;
       await s.send({ t: 'sync', d, ask: 1 }, await this.store.stateVector(d));
     }
+    void this.fetchBlobs();
+  }
+
+  /** Looks for a file again, even with people who said earlier that they did not have it. */
+  retryBlob(hash: string) {
+    for (const r of this.refused) if (r.endsWith(hash)) this.refused.delete(r);
     void this.fetchBlobs();
   }
 

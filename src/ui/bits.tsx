@@ -5,7 +5,8 @@ import { Check, CheckCheck, Clock, Download, FileText, LoaderCircle, X, type Luc
 import { db } from '../lib/db';
 import { formatDuration, formatSize } from '../lib/media';
 import type { Attachment, Contact, MessageRow, Person } from '../lib/types';
-import { store, useNet } from '../core/app';
+import { net, store, useNet } from '../core/app';
+import { orderAgain } from '../core/files';
 
 /* ---------- routing ---------- */
 
@@ -148,12 +149,12 @@ export function Qr({ text, label }: { text: string; label: string }) {
 
 /* ---------- attachments ---------- */
 
-function useBlobUrl(hash: string) {
+export function useBlobUrl(hash: string) {
   const row = useLiveQuery(() => db.blobs.get(hash), [hash]);
   const [url, setUrl] = useState<string>();
   const blob = row?.blob;
   useEffect(() => {
-    if (!blob) return;
+    if (!blob) return setUrl(undefined);
     const u = URL.createObjectURL(blob);
     setUrl(u);
     return () => URL.revokeObjectURL(u);
@@ -164,9 +165,23 @@ function useBlobUrl(hash: string) {
 export function AttachmentView({ a, onRemove }: { a: Attachment; onRemove?: () => void }) {
   const url = useBlobUrl(a.hash);
   const online = Object.keys(useNet().peers).length > 0;
+  const coming = useLiveQuery(async () => !!(await db.wants.get(a.hash)) || !!(await db.blobs.get(a.hash)), [a.hash], true);
   const remove = onRemove && (
     <button type="button" className="icon-btn" aria-label={`Remove ${a.name}`} onClick={onRemove}><X size={16} /></button>
   );
+  if (!url && !coming) {
+    const again = async () => (await orderAgain(a.hash)) && net.retryBlob(a.hash);
+    return (
+      <div className="flex items-center gap-2 rounded-xl bg-current/5 px-3 py-2 text-sm">
+        <FileText size={18} className="shrink-0" aria-hidden />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate">{a.name}</span>
+          <span className="block text-muted">Not on this device ({formatSize(a.size)})</span>
+        </span>
+        {remove || <button type="button" className="min-h-9 shrink-0 font-semibold underline" onClick={() => void again()}>Get it again</button>}
+      </div>
+    );
+  }
   if (!url) {
     return (
       <div className="flex items-center gap-2 rounded-xl bg-current/5 px-3 py-2 text-sm">
