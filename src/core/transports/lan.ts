@@ -1,5 +1,4 @@
 import { concat, hex, unhex } from '../../lib/bytes';
-import { addressOf } from '../../lib/crypto';
 import type { Link } from '../session';
 
 /**
@@ -16,7 +15,7 @@ export class LanTransport {
 
   constructor(
     private url: string,
-    private myId: string,
+    private address: string,
     private onLink: (l: Link) => void,
     private onState: () => void,
   ) {}
@@ -28,7 +27,7 @@ export class LanTransport {
       this.ws = ws;
       ws.binaryType = 'arraybuffer';
       ws.onopen = () => {
-        ws.send(JSON.stringify({ t: 'join', addr: addressOf(this.myId) }));
+        ws.send(JSON.stringify({ t: 'join', addr: this.address }));
         this.up = true;
         this.onState();
       };

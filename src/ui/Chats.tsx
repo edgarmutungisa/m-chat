@@ -118,7 +118,7 @@ function ChatView({ id }: { id: string }) {
   const [reply, setReply] = useState<MessageRow>();
   const [adding, setAdding] = useState(false);
   const names = useNames(conv?.people);
-  const { peers } = useNet();
+  const { peers, server } = useNet();
   const end = useRef<HTMLDivElement>(null);
   const lastId = messages?.at(-1)?.id;
 
@@ -148,7 +148,7 @@ function ChatView({ id }: { id: string }) {
         <div className="min-w-0 flex-1">
           <h1 className="truncate leading-tight font-bold">{name}</h1>
           <p className="truncate text-sm text-muted">
-            {group ? `${conv.people.length} people, ${live} connected` : live ? 'Connected now' : 'Not connected, delivers later'}
+            {group ? `${conv.people.length} people, ${live} connected` : live ? 'Connected now' : server ? 'Not connected, will get it when they open M Chat' : 'Not connected, delivers later'}
           </p>
         </div>
         {group && (

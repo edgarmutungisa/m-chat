@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Ban, Copy, Link2, MessageCircle, QrCode, ScanLine, Settings2, Share2, Smartphone, UserCheck } from 'lucide-react';
-import { db } from '../lib/db';
-import { addPerson, inviteLink, net, readInvite, saveSettings, store, toast, updateProfile, useApp, useNet } from '../core/app';
+import { AtSign, BadgeCheck, Ban, Copy, Link2, MessageCircle, QrCode, ScanLine, Settings2, Share2, Smartphone, UserCheck } from 'lucide-react';
+import { addByHandle, addPerson, hasServer, inviteLink, net, readInvite, saveSettings, store, toast, updateProfile, useApp, useNet } from '../core/app';
 import type { Contact } from '../lib/types';
 import { Avatar, go, Modal, Qr, useContacts, when } from './bits';
+import { DevicesSection, HandleNotice } from './Devices';
 import { copy } from './Pair';
 import { Scanner } from './Scanner';
 import { ProfileFields } from './Welcome';
@@ -15,12 +15,19 @@ export function People({ onPair }: { onPair: () => void }) {
   const { peers } = useNet();
   const { profile } = useApp();
   const [sheet, setSheet] = useState<'invite' | 'add' | 'settings'>();
+  const [handle, setHandle] = useState('');
   const link = inviteLink(profile!);
+  const find = async () => {
+    const p = await addByHandle(handle);
+    if (!p) return;
+    setHandle('');
+    go('chats/' + (await store.ensureDm(p)));
+  };
 
   const openChat = async (c: Contact) => go('chats/' + (await store.ensureDm(c)));
   const block = async (c: Contact) => {
     if (!c.blocked && !confirm(`Block ${c.name}? They won’t be able to connect to you.`)) return;
-    await db.contacts.update(c.id, { blocked: c.blocked ? 0 : 1 });
+    await store.putContact({ ...c, blocked: c.blocked ? 0 : 1 });
     if (c.blocked) net.reach(c.id);
     else net.disconnect(c.id);
   };
@@ -41,10 +48,22 @@ export function People({ onPair }: { onPair: () => void }) {
           <button className="icon-btn" aria-label="Settings" title="Settings" onClick={() => setSheet('settings')}><Settings2 size={22} /></button>
         </div>
 
+        <HandleNotice onChange={() => setSheet('settings')} />
+        {hasServer && (
+          <form className="flex gap-2" onSubmit={(e) => (e.preventDefault(), void find())}>
+            <span className="field flex items-center gap-2 py-0 focus-within:outline-2 focus-within:outline-accent">
+              <AtSign size={18} aria-hidden className="text-muted" />
+              <input aria-label="Add someone by handle" placeholder="Add someone by handle" required autoCapitalize="none" autoCorrect="off" spellCheck={false}
+                className="min-h-11 w-full bg-transparent outline-none placeholder:text-muted" value={handle} onChange={(e) => setHandle(e.target.value)} />
+            </span>
+            <button className="btn-main">Add</button>
+          </form>
+        )}
+
         <div className="grid gap-3 sm:grid-cols-2">
           <section className="space-y-3 rounded-2xl bg-panel p-4">
             <h2 className="flex items-center gap-2 font-bold"><Link2 size={18} aria-hidden /> Someone far away</h2>
-            <p className="text-muted">Send your invite link. You connect whenever you’re both online.</p>
+            <p className="text-muted">Send your invite link. It opens the app and starts a chat with you.</p>
             <button className="btn-main w-full" data-testid="invite" data-link={link} onClick={() => void share()}><Share2 size={18} aria-hidden /> Share invite link</button>
             <div className="grid grid-cols-2 gap-2">
               <button className="btn-soft px-2" onClick={() => setSheet('invite')}><QrCode size={18} aria-hidden /> Show QR</button>
@@ -65,7 +84,9 @@ export function People({ onPair }: { onPair: () => void }) {
               <button className="row min-w-0" onClick={() => void openChat(c)}>
                 <Avatar name={c.name} id={c.id} live={c.id in peers} />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate font-semibold">{c.name} {c.handle && <span className="font-normal text-muted">@{c.handle}</span>}</span>
+                  <span className="block truncate font-semibold">{c.name} {c.handle && <span className="font-normal text-muted">@{c.handle}</span>}
+                    {c.genuine && c.checked === c.handle && <BadgeCheck size={16} role="img" aria-label="This handle is theirs" className="ml-1 inline text-read" />}
+                    {c.genuine === false && c.checked === c.handle && <span className="ml-1 text-sm font-semibold text-danger">Not their handle</span>}</span>
                   <span className="block truncate text-sm text-muted">
                     {c.blocked ? 'Blocked' : peers[c.id] ? ROUTE[peers[c.id]] : c.lastSeen ? `Last connected ${when(c.lastSeen)}` : 'Waiting for the first connection'}{c.team && `, ${c.team}`}
                   </span>
@@ -139,6 +160,8 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
 
   return (
     <Modal title="Settings" onClose={onClose}>
+      {/* Outside the form: its own scanner has a form that would otherwise save the settings. */}
+      {hasServer && <div className="mb-5 border-b border-line pb-5"><DevicesSection /></div>}
       <form className="space-y-4" onSubmit={(e) => (e.preventDefault(), void save())}>
         {!installed && (
           <div className="rounded-xl bg-mine p-3">

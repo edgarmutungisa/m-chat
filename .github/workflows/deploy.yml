@@ -27,7 +27,8 @@ jobs:
       - run: npm run build
         env:
           BASE_PATH: /${{ github.event.repository.name }}/
-          # Optional. Leave these repository variables unset to use PeerJS only.
+          # Optional repository variables. Without a server, both people must be connected at once.
+          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL }}
           VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
       - if: github.ref == 'refs/heads/main'

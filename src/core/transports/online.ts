@@ -1,5 +1,4 @@
 import { Peer, type DataConnection } from 'peerjs';
-import { addressOf } from '../../lib/crypto';
 import type { Link } from '../session';
 
 const PROBE = 'https://0.peerjs.com/peerjs/id';
@@ -15,7 +14,7 @@ export class OnlineTransport {
   private stopped = false;
 
   constructor(
-    private myId: string,
+    private address: string,
     private onLink: (l: Link, peerId?: string) => void,
     private onState: () => void,
   ) {}
@@ -78,7 +77,7 @@ export class OnlineTransport {
         }
       } else return this.retry();
     }
-    const p = new Peer('mc-' + addressOf(this.myId), { debug: 0 });
+    const p = new Peer('mc-' + this.address, { debug: 0 });
     this.peer = p;
     p.on('open', () => this.set(true));
     p.on('connection', (c) => this.wire(c));
@@ -109,8 +108,8 @@ export class OnlineTransport {
     c?.close();
   }
 
-  dial(peerId: string) {
-    const addr = 'mc-' + addressOf(peerId);
+  dial(address: string, peerId: string) {
+    const addr = 'mc-' + address;
     if (!this.up || !this.peer || this.dialing.has(addr)) return;
     const c = this.peer.connect(addr, { reliable: true, serialization: 'raw' });
     if (!c) return;

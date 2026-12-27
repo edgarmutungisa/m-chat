@@ -1,6 +1,6 @@
 import type { RealtimeChannel, RealtimeClient } from '@supabase/realtime-js';
 import { b64, unb64 } from '../../lib/bytes';
-import { addressOf, digest } from '../../lib/crypto';
+import { digest } from '../../lib/crypto';
 import { utf8 } from '../../lib/bytes';
 import type { Link } from '../session';
 
@@ -14,17 +14,14 @@ export class CloudTransport {
   private client?: RealtimeClient;
   private pairs = new Map<string, { ch: RealtimeChannel; link?: Link; greeted?: boolean }>();
   private stopped = false;
-  private me: string;
 
   constructor(
     private url: string,
     private key: string,
-    myId: string,
+    private me: string,
     private onLink: (l: Link, peerId?: string) => void,
     private onState: () => void,
-  ) {
-    this.me = addressOf(myId);
-  }
+  ) {}
 
   async start() {
     const { RealtimeClient } = await import('@supabase/realtime-js');
@@ -51,8 +48,7 @@ export class CloudTransport {
     void this.client?.disconnect();
   }
 
-  dial(peerId: string) {
-    const addr = addressOf(peerId);
+  dial(addr: string, peerId: string) {
     if (!this.up || this.pairs.has(addr)) return;
     this.join(addr, peerId);
     const inbox = this.client!.channel(`mc:in:${addr}`);

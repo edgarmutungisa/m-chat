@@ -1,0 +1,21 @@
+{
+  "name": "m-chat-server",
+  "main": "worker.js",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "vars": {
+    // Websites allowed to use this server, separated by commas.
+    "ORIGINS": "https://edgarmutungisa.github.io",
+    // New accounts are refused beyond this, which keeps usage inside the free plan.
+    "MAX_ACCOUNTS": "200"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "REGISTRY", "class_name": "Registry" },
+      { "name": "BOX", "class_name": "Box" },
+      { "name": "LINK", "class_name": "Link" }
+    ]
+  },
+  // SQLite-backed objects are the kind included in the free plan.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Registry", "Box", "Link"] }]
+}

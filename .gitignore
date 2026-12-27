@@ -5,3 +5,6 @@ dist
 server/.cert
 .DS_Store
 *.log
+.wrangler
+.dev.vars
+dist-*

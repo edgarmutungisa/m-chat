@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ArrowRight } from 'lucide-react';
-import { readInvite, register } from '../core/app';
+import { handleOwner, hasServer, readInvite, register } from '../core/app';
+import { JoinAccount } from './Devices';
 import { Logo } from './App';
 
 export function ProfileFields({ v, set }: { v: { name: string; handle: string; team: string }; set: (v: { name: string; handle: string; team: string }) => void }) {
@@ -14,8 +15,8 @@ export function ProfileFields({ v, set }: { v: { name: string; handle: string; t
         <span className="mb-1 block font-semibold">Handle</span>
         <span className="flex items-center rounded-xl border border-line bg-panel pl-3.5 focus-within:outline-2 focus-within:outline-accent">
           <span className="text-muted">@</span>
-          <input className="w-full bg-transparent py-2.5 pr-3 pl-0.5 outline-none" required maxLength={30} pattern="@?[\w.\-]+"
-            title="Letters, numbers, dots, dashes and underscores" autoCapitalize="none" autoCorrect="off" spellCheck={false}
+          <input className="w-full bg-transparent py-2.5 pr-3 pl-0.5 outline-none" required maxLength={30} pattern="@?[A-Za-z0-9][\w.\-]{1,29}"
+            title="At least 2 letters or numbers. Dots, dashes and underscores are fine too." autoCapitalize="none" autoCorrect="off" spellCheck={false}
             value={v.handle} onChange={(e) => set({ ...v, handle: e.target.value })} />
         </span>
       </label>
@@ -30,6 +31,18 @@ export function ProfileFields({ v, set }: { v: { name: string; handle: string; t
 export function Welcome() {
   const [v, set] = useState({ name: '', handle: '', team: '' });
   const [busy, setBusy] = useState(false);
+  const [taken, setTaken] = useState('');
+  const [joining, setJoining] = useState(false);
+  const submit = async () => {
+    setBusy(true);
+    setTaken('');
+    // Offline, the handle is reserved later, the first time there is internet.
+    if (await handleOwner(v.handle)) {
+      setTaken(v.handle.replace(/^@/, ''));
+      return setBusy(false);
+    }
+    await register(v.name, v.handle, v.team).catch(() => setBusy(false));
+  };
   const inviter = readInvite(location.href);
   return (
     <main className="flex min-h-dvh flex-col bg-brand text-on-brand md:grid md:grid-cols-2">
@@ -43,15 +56,13 @@ export function Welcome() {
         </p>
       </div>
       <div className="flex flex-1 items-start justify-center rounded-t-3xl bg-bg px-5 py-8 text-ink md:items-center md:rounded-none">
-        <form className="w-full max-w-sm space-y-4" onSubmit={(e) => {
-          e.preventDefault();
-          setBusy(true);
-          void register(v.name, v.handle, v.team).catch(() => setBusy(false));
-        }}>
+        {joining ? <JoinAccount onBack={() => setJoining(false)} /> : <form className="w-full max-w-sm space-y-4" onSubmit={(e) => (e.preventDefault(), void submit())}>
           <ProfileFields v={v} set={set} />
+          {taken && <p role="alert" className="rounded-xl bg-danger/10 px-3 py-2 text-danger">Someone already uses @{taken}. Try another handle.</p>}
           <button className="btn-main w-full" disabled={busy}>Start messaging <ArrowRight size={18} aria-hidden /></button>
+          {hasServer && <button type="button" className="btn-soft w-full" onClick={() => setJoining(true)}>I already have an account</button>}
           <p className="text-sm text-muted">No phone number, email or password. Your identity is created on this device and stays here.</p>
-        </form>
+        </form>}
       </div>
     </main>
   );

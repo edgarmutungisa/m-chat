@@ -1,7 +1,7 @@
 import * as Y from 'yjs';
 import { db } from '../lib/db';
-import { digest, dmId, isId, mailDocId, sign, verify, type Identity } from '../lib/crypto';
-import type { Attachment, Body, Conv, ConvKind, MessageRow, Person, Status } from '../lib/types';
+import { digest, dmId, isId, mailDocId, selfId, sign, verify, type Identity } from '../lib/crypto';
+import type { Attachment, Body, Contact, Conv, ConvKind, Draft, MailState, MessageRow, Person, Status } from '../lib/types';
 
 /*
  * Each conversation is one Yjs document with these shared maps:
@@ -10,6 +10,8 @@ import type { Attachment, Body, Conv, ConvKind, MessageRow, Person, Status } fro
  *   e  `${message}|${user}`  -> emoji ('' once removed)
  *   u  user id               -> [name, handle, team, left?]   (groups and mail)
  *   i  'title'               -> string                        (groups)
+ * My own devices also share one private document with:
+ *   c  contacts   l  mail labels and archive   d  drafts   p  profile   v  device names
  * Merging is idempotent, so a message that arrives over several routes, or is
  * re-sent from the outbox, still exists exactly once.
  */
@@ -19,6 +21,7 @@ export const kindOf = (doc: string): ConvKind | undefined =>
   /^dm:[0-9a-f]{32}$/.test(doc) ? 'dm'
   : /^grp:[\w-]{8,64}$/.test(doc) ? 'grp'
   : /^mail:[\w-]{8,64}:[0-9a-f]{24}$/.test(doc) ? 'mail'
+  : /^self:[0-9a-f]{32}$/.test(doc) ? 'self'
   : undefined;
 
 type UpdateListener = (doc: string, update: Uint8Array, origin: unknown) => void;
@@ -27,11 +30,18 @@ export class Store {
   onUpdate?: UpdateListener;
   onWant?: () => void;
   onIncoming?: (m: MessageRow) => void;
+  /** Something changed that people who are not connected should be sent. */
+  onDirty?: () => void;
+  onProfile?: (p: Person) => void;
+  onSelf?: () => void;
+  readonly selfDoc: string;
   private docs = new Map<string, Promise<Y.Doc>>();
   private chains = new Map<string, Promise<unknown>>();
   private sinceCompact = new Map<string, number>();
 
-  constructor(readonly me: Identity, public profile: Person) {}
+  constructor(readonly me: Identity, public profile: Person) {
+    this.selfDoc = selfId(me.id);
+  }
 
   /* ---------- documents ---------- */
 
@@ -56,12 +66,28 @@ export class Store {
     });
     const touched = (e: Y.YMapEvent<unknown>) => {
       const ids = new Set([...e.keysChanged].map((k) => String(k).split('|')[0]));
-      void this.queue(id, () => this.project(id, doc, ids));
+      void this.queue(id, () => this.project(id, doc, ids, !e.transaction.local));
+      if (!e.transaction.local) return;
+      const receipts = e.target === doc.getMap('r');
+      void this.queue(id, () => this.markDirty(id, receipts ? ids : undefined));
     };
     doc.getMap('m').observe(touched);
     doc.getMap('r').observe(touched);
     doc.getMap('e').observe(touched);
-    const info = () => void this.queue(id, () => this.projectConv(id, doc));
+    const info = (e: Y.YMapEvent<unknown>) => {
+      void this.queue(id, () => this.projectConv(id, doc));
+      if (e.transaction.local) void this.queue(id, () => this.markDirty(id));
+    };
+    if (id === this.selfDoc) {
+      for (const k of ['c', 'l', 'd', 'p', 'v']) {
+        doc.getMap(k).observe((e) => {
+          const keys = [...e.keysChanged].map(String);
+          void this.queue(id, () => this.projectSelf(doc, k, keys));
+          if (e.transaction.local) void this.queue(id, () => this.markDirty(id));
+          this.onSelf?.();
+        });
+      }
+    }
     doc.getMap('u').observe(info);
     doc.getMap('i').observe(info);
 
@@ -101,6 +127,7 @@ export class Store {
 
   private people(id: string, doc: Y.Doc, conv?: Conv): Person[] {
     if (kindOf(id) === 'dm') return conv?.people ?? [];
+    if (kindOf(id) === 'self') return [this.profile];
     const out: Person[] = [];
     doc.getMap('u').forEach((v, k) => {
       if (isId(k) && Array.isArray(v) && !v[3]) out.push(cleanPerson({ id: k, name: v[0], handle: v[1], team: v[2] }));
@@ -136,7 +163,7 @@ export class Store {
     if (!people.some((p) => p.id === this.me.id)) return;
     for (const p of people) {
       if (p.id === this.me.id || (await db.contacts.get(p.id))) continue;
-      await db.contacts.add({ ...p, addedAt: Date.now(), lastSeen: 0, blocked: 0 }).catch(() => {});
+      await this.putContact(p);
     }
   }
 
@@ -145,7 +172,7 @@ export class Store {
     for (const c of await db.convs.where('kind').anyOf('grp', 'mail').toArray()) await this.introduce(c.people);
   }
 
-  private async project(id: string, doc: Y.Doc, ids: Set<string>) {
+  private async project(id: string, doc: Y.Doc, ids: Set<string>, remote = false) {
     if (!(await db.convs.get(id))) await this.projectConv(id, doc);
     const conv = (await db.convs.get(id))!;
     const M = doc.getMap('m');
@@ -161,7 +188,7 @@ export class Store {
       const seen: Record<string, number> = {};
       const reactions: Record<string, string> = {};
       for (const uid of new Set([...conv.memberIds, ...(old?.rcpt ?? [])])) {
-        const r = R.get(`${msgId}|${uid}`);
+        const r = R.get(`${msgId}|${uid}|read`) ? 2 : R.get(`${msgId}|${uid}`);
         if (r === 1 || r === 2) seen[uid] = r;
         const e = E.get(`${msgId}|${uid}`);
         if (typeof e === 'string' && e && e.length <= 16) reactions[uid] = e;
@@ -172,7 +199,8 @@ export class Store {
         at: old?.at ?? Math.min(body.ts, Date.now()),
         mine: mine ? 1 : 0,
         unread: mine || seen[this.me.id] === 2 ? 0 : 1,
-        status: mine ? statusOf(old?.status ?? 0, rcpt.filter((x) => conv.memberIds.includes(x)), seen) : 0,
+        status: mine ? statusOf(old?.status ?? (remote ? 1 : 0), // written on my other device, which sent it
+           rcpt.filter((x) => conv.memberIds.includes(x)), seen) : 0,
         rcpt,
         seen,
         reactions,
@@ -232,6 +260,125 @@ export class Store {
     } catch {
       return;
     }
+  }
+
+  /* ---------- what my own devices share ---------- */
+
+  /** Creates the private document, bringing in anything saved before it existed. */
+  async openSelf() {
+    const doc = await this.open(this.selfDoc);
+    if (!(await db.convs.get(this.selfDoc))) await this.projectConv(this.selfDoc, doc);
+    const [contacts, mail, drafts] = await Promise.all([db.contacts.toArray(), db.mail.toArray(), db.drafts.toArray()]);
+    doc.transact(() => {
+      const [C, L, D, P] = ['c', 'l', 'd', 'p'].map((k) => doc.getMap(k));
+      contacts.forEach((c) => C.has(c.id) || C.set(c.id, packContact(c)));
+      mail.forEach((m) => L.has(m.tid) || L.set(m.tid, JSON.stringify(m)));
+      drafts.forEach((d) => D.has(d.id) || D.set(d.id, JSON.stringify(d)));
+      if (!P.has('me')) P.set('me', packPerson(this.profile));
+    });
+    await this.settled(this.selfDoc);
+    for (const k of ['c', 'l', 'd', 'p']) await this.projectSelf(doc, k, [...doc.getMap(k).keys()]);
+  }
+
+  private async setSelf(map: string, key: string, value: unknown) {
+    const doc = await this.open(this.selfDoc);
+    const m = doc.getMap(map);
+    if (JSON.stringify(m.get(key)) !== JSON.stringify(value)) m.set(key, value);
+    await this.settled(this.selfDoc);
+  }
+
+  private async projectSelf(doc: Y.Doc, map: string, keys: string[]) {
+    for (const k of keys) {
+      const v = doc.getMap(map).get(k);
+      if (map === 'c' && isId(k) && Array.isArray(v)) {
+        const p = cleanPerson({ id: k, name: v[0], handle: v[1], team: v[2] });
+        const old = await db.contacts.get(k);
+        await db.contacts.put({ lastSeen: 0, ...old, ...p, addedAt: Number(v[3]) || Date.now(), blocked: v[4] ? 1 : 0 });
+      } else if (map === 'l' && typeof v === 'string') {
+        const m = JSON.parse(v) as MailState;
+        await db.mail.put({ tid: k, archived: m.archived ? 1 : 0, labels: Array.isArray(m.labels) ? m.labels.map(String) : [] });
+      } else if (map === 'd') {
+        if (typeof v === 'string' && v) await db.drafts.put({ ...(JSON.parse(v) as Draft), id: k });
+        else await db.drafts.delete(k);
+      } else if (map === 'p' && Array.isArray(v)) {
+        this.profile = cleanPerson({ id: this.me.id, name: v[0], handle: v[1], team: v[2] });
+        this.onProfile?.(this.profile);
+      }
+    }
+  }
+
+  async putContact(p: Person & Partial<Contact>) {
+    const old = await db.contacts.get(p.id);
+    const c = { addedAt: Date.now(), blocked: 0 as const, ...old, ...p };
+    await this.setSelf('c', p.id, packContact(c));
+  }
+  putProfile = (p: Person) => this.setSelf('p', 'me', packPerson(p));
+  putDraft = (d: Draft) => this.setSelf('d', d.id, JSON.stringify(d));
+  dropDraft = (id: string) => this.setSelf('d', id, '');
+  async putMail(tid: string, p: Partial<MailState>) {
+    const old = await db.mail.get(tid);
+    await this.setSelf('l', tid, JSON.stringify({ tid, archived: 0, labels: [], ...old, ...p }));
+  }
+  nameDevice = (slot: number, name: string) => this.setSelf('v', String(slot), name);
+  async deviceNames(): Promise<Record<string, string>> {
+    return (await this.open(this.selfDoc)).getMap('v').toJSON() as Record<string, string>;
+  }
+
+  /* ---------- post for people who are not connected ---------- */
+
+  /**
+   * Remembers who still needs this document. Read and delivery marks only matter
+   * to whoever wrote the message, which keeps busy groups from flooding the server.
+   */
+  private async markDirty(id: string, receiptsFor?: Set<string>) {
+    const conv = await db.convs.get(id);
+    if (!conv) return;
+    const to = receiptsFor
+      ? (await db.messages.bulkGet([...receiptsFor])).map((m) => m?.by)
+      : conv.memberIds;
+    for (const who of new Set([...to, this.me.id])) if (who) await this.touchPost(id, who);
+    this.onDirty?.();
+  }
+
+  private async touchPost(doc: string, to: string, fromStart = false) {
+    const key = `${doc}|${to}`;
+    const old = await db.posts.get(key);
+    await db.posts.put({ ...old, key, doc, to, dirty: 1, rev: (old?.rev ?? 0) + 1, ...(fromStart ? { sv: undefined } : {}) });
+  }
+
+  /** A new device of mine starts empty, so send it everything. */
+  async repostToSelf() {
+    const ids = await db.convs.toCollection().primaryKeys();
+    ids.sort((a, b) => Number(b === this.selfDoc) - Number(a === this.selfDoc));
+    for (const id of ids) await this.touchPost(id, this.me.id, true);
+    this.onDirty?.();
+  }
+
+  /** Someone is missing part of a conversation and said how much of it they have. */
+  async repostFrom(doc: string, to: string, have: Uint8Array) {
+    await this.touchPost(doc, to);
+    await db.posts.update(`${doc}|${to}`, { sv: have.length ? have.slice() : undefined });
+    this.onDirty?.();
+  }
+
+  /** True if updates arrived that build on others this device has never seen. */
+  async hasGap(id: string) {
+    return !!(await db.convs.get(id)) && !!(await this.open(id)).store.pendingStructs;
+  }
+
+  /** On first use, assume old conversations are settled unless something is still waiting. */
+  async preparePosts() {
+    if (await db.kv.get('posts')) return;
+    for (const c of await db.convs.toArray()) {
+      const sv = await this.stateVector(c.id);
+      for (const to of c.memberIds) {
+        const waiting = await db.outbox.where('doc').equals(c.id).and((o) => o.to === to).count();
+        const met = to === this.me.id || !!(await db.contacts.get(to))?.lastSeen;
+        const key = `${c.id}|${to}`;
+        if (!(await db.posts.get(key))) await db.posts.put({ key, doc: c.id, to, rev: 1, ...(waiting || !met ? { dirty: 1 } : { dirty: 0, sv }) });
+      }
+    }
+    await db.kv.put({ k: 'posts', v: 1 });
   }
 
   /* ---------- actions ---------- */
@@ -314,7 +461,13 @@ export class Store {
     const rows = await db.messages.where('[doc+unread]').equals([id, 1]).toArray();
     if (!rows.length) return;
     const doc = await this.open(id);
-    doc.transact(() => rows.forEach((m) => doc.getMap('r').set(`${m.id}|${this.me.id}`, 2)));
+    const R = doc.getMap('r');
+    // "Read" also gets a key of its own. Another of my devices may be writing "delivered"
+    // at the same moment, and whichever of the two won would otherwise replace the other.
+    doc.transact(() => rows.forEach((m) => {
+      R.set(`${m.id}|${this.me.id}`, 2);
+      R.set(`${m.id}|${this.me.id}|read`, 1);
+    }));
   }
 
   async markSent(id: string) {
@@ -346,7 +499,21 @@ export class Store {
 
   async isShared(id: string, peer: string): Promise<boolean | undefined> {
     const c = await db.convs.get(id);
-    return c ? c.memberIds.includes(peer) : undefined;
+    // My other devices share everything, including groups I have left.
+    return c ? peer === this.me.id || c.memberIds.includes(peer) : undefined;
+  }
+
+  /** Works out who a chat from my other device is with. */
+  private async findPeer(id: string, u: Uint8Array): Promise<Person | undefined> {
+    const known = (await db.contacts.toArray()).find((c) => dmId(this.me.id, c.id) === id);
+    if (known) return known;
+    const probe = new Y.Doc();
+    Y.applyUpdate(probe, u);
+    for (const v of probe.getMap('m').values()) {
+      const by = Array.isArray(v) && typeof v[0] === 'string' ? (JSON.parse(v[0]) as Body).by : '';
+      if (isId(by) && dmId(this.me.id, by) === id) return cleanPerson({ id: by });
+    }
+    return;
   }
 
   /** Returns false if the update needs the full document before it can be accepted. */
@@ -354,11 +521,14 @@ export class Store {
     const kind = kindOf(id);
     const shared = await this.isShared(id, from.id);
     if (!kind || shared === false) return true;
+    if (kind === 'self' && (from.id !== this.me.id || id !== this.selfDoc)) return true;
     if (shared === undefined) {
       if (kind === 'dm') {
-        if (id !== dmId(this.me.id, from.id)) return true;
-        await this.ensureDm(from);
-      } else {
+        const peer = from.id === this.me.id ? await this.findPeer(id, u) : from;
+        if (!peer) return false;
+        if (id !== dmId(this.me.id, peer.id)) return true;
+        await this.ensureDm(peer);
+      } else if (kind !== 'self') {
         // Look before accepting a new conversation: both of us must be in it.
         const probe = new Y.Doc();
         Y.applyUpdate(probe, u);
@@ -373,6 +543,8 @@ export class Store {
     return true;
   }
 }
+
+const packContact = (c: Person & { addedAt?: number; blocked?: 0 | 1 }) => [c.name, c.handle, c.team, c.addedAt ?? 0, c.blocked ?? 0];
 
 function dmMember(doc: string, by: string, me: string) {
   // For my own messages the id is checked against the stored peer by the signature's doc field.

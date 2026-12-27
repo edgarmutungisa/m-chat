@@ -1,12 +1,14 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
+import { collect, PART, split } from '../src/core/parts';
 import { decodePairing, encodePairing } from '../src/core/sdp';
 import { Session, type Link } from '../src/core/session';
 import { statusOf, Store } from '../src/core/store';
 import { random } from '../src/lib/bytes';
-import { createIdentity, dmId, mailDocId, sign, type Identity } from '../src/lib/crypto';
+import { createIdentity, dmId, mailDocId, openSealed, sealTo, sign, xPublic, xSecret, type Identity } from '../src/lib/crypto';
 import { db } from '../src/lib/db';
+import { fromRecoveryCode, toRecoveryCode } from '../src/lib/recovery';
 import type { Body, Person } from '../src/lib/types';
 
 const person = (id: string, name = 'P'): Person => ({ id, name, handle: name.toLowerCase(), team: '' });
@@ -83,6 +85,32 @@ describe('encrypted sessions', () => {
   });
 });
 
+describe('sealed post and recovery', () => {
+  it('opens only for the recipient, and names the true sender', () => {
+    const [a, b, c] = [createIdentity(), createIdentity(), createIdentity()];
+    const box = sealTo(a, xPublic(b.id), new Uint8Array([1, 2, 3]));
+    expect(openSealed(xSecret(b), box)).toEqual({ from: a.id, data: new Uint8Array([1, 2, 3]) });
+    expect(() => openSealed(xSecret(c), box)).toThrow();
+    const forged = box.slice();
+    forged.set(sealTo(c, xPublic(b.id), new Uint8Array()).subarray(0, 32));
+    expect(() => openSealed(xSecret(b), forged)).toThrow();
+  });
+  it('survives handwriting, and catches typing mistakes', () => {
+    const secret = random(32);
+    const code = toRecoveryCode(secret);
+    expect(fromRecoveryCode(code.toLowerCase().replace(/-/g, ' ').replace(/0/g, 'o').replace(/1/g, 'l'))).toEqual(secret);
+    expect(fromRecoveryCode((code[0] === '2' ? '3' : '2') + code.slice(1))).toBeUndefined();
+  });
+  it('connects two devices of the same person', async () => {
+    const [la, lb] = wire();
+    const me = createIdentity();
+    const a = new Session(la, me, me.id, () => ({}));
+    const b = new Session(lb, me, me.id, () => ({}));
+    await wait();
+    expect([a.ready, b.ready]).toEqual([true, true]);
+  });
+});
+
 describe('store', () => {
   const me = createIdentity();
   const peer = createIdentity();
@@ -117,6 +145,55 @@ describe('store', () => {
     expect(await db.messages.count()).toBe(1);
     expect((await db.messages.toArray())[0].status).toBe(2);
     expect(await db.outbox.count()).toBe(0);
+  });
+
+  it.each([1, 4_000_000_000])('keeps a message read when my other device marks it delivered at the same time (%i)', async (clientID) => {
+    const id = await store.ensureDm(person(peer.id));
+    const theirs = new Y.Doc();
+    const [msg, value] = incoming(id, peer, 'hi');
+    theirs.getMap('m').set(msg, value);
+    const sent = Y.encodeStateAsUpdate(theirs);
+
+    const phone = new Y.Doc();
+    phone.clientID = clientID; // the highest number wins a tie, so try both ends
+    Y.applyUpdate(phone, sent);
+    phone.getMap('r').set(`${msg}|${me.id}`, 1);
+
+    await store.applyRemote(id, sent, person(peer.id));
+    await store.markRead(id);
+    await store.settled(id);
+    await store.applyRemote(id, Y.encodeStateAsUpdate(phone), person(me.id));
+    await store.settled(id);
+    expect((await db.messages.get(msg))!.unread).toBe(0);
+  });
+
+  it('puts a long history back together from parts, even if one is sent twice', async () => {
+    const whole = new Uint8Array(PART * 2 + 5).map((_, i) => i % 251);
+    const parts = split(whole);
+    expect(parts).toHaveLength(3);
+    const stale = split(whole)[2];
+    await collect(peer.id, 'x', stale.part, stale.data);
+    expect(await collect(peer.id, 'x', parts[0].part, parts[0].data)).toBeUndefined();
+    expect(await collect(peer.id, 'x', parts[0].part, parts[0].data)).toBeUndefined();
+    expect(await collect(peer.id, 'x', parts[1].part, parts[1].data)).toBeUndefined();
+    const back = await collect(peer.id, 'x', parts[2].part, parts[2].data);
+    expect(back && Buffer.compare(back, whole)).toBe(0);
+    expect(await db.kv.count()).toBe(0);
+    expect(await collect(peer.id, 'x', { id: 'a', i: 0, n: 1e9 }, whole)).toBeUndefined();
+  });
+
+  it('notices missing history and is healed by a repost', async () => {
+    const id = await store.ensureDm(person(peer.id));
+    const theirs = new Y.Doc();
+    const add = (t: string) => theirs.getMap('m').set(...(incoming(id, peer, t) as [string, unknown]));
+    add('first');
+    const before = Y.encodeStateVector(theirs);
+    add('second');
+    await store.applyRemote(id, Y.encodeStateAsUpdate(theirs, before), person(peer.id));
+    expect(await store.hasGap(id)).toBe(true);
+    await store.applyRemote(id, Y.encodeStateAsUpdate(theirs, await store.stateVector(id)), person(peer.id));
+    expect(await store.hasGap(id)).toBe(false);
+    expect((await db.messages.toArray()).map((m) => m.text).sort()).toEqual(['first', 'second']);
   });
 
   it('survives a restart with the outbox intact', async () => {

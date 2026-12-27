@@ -3,7 +3,10 @@ import { b64, fromUtf8, unb64, utf8 } from '../lib/bytes';
 import { createIdentity, isId, type Identity } from '../lib/crypto';
 import { db, getKv, setKv } from '../lib/db';
 import type { Person, Settings } from '../lib/types';
-import { Net } from './net';
+import { lookupHandle, SERVER, type Joined } from './mailbox';
+import { Net, type HandleState } from './net';
+import * as Y from 'yjs';
+import { selfId } from '../lib/crypto';
 import { cleanPerson, preview, Store } from './store';
 
 export type Phase = 'loading' | 'elsewhere' | 'welcome' | 'ready';
@@ -16,6 +19,12 @@ interface AppState {
   toasts: Toast[];
   settings: Settings;
   profile?: Person;
+  handleState: HandleState;
+}
+interface Saved {
+  secret: string;
+  profile: Person;
+  slot?: number;
 }
 
 const DEFAULTS: Settings = {
@@ -25,7 +34,7 @@ const DEFAULTS: Settings = {
   notify: false,
 };
 
-let state: AppState = { phase: 'loading', toasts: [], settings: DEFAULTS };
+let state: AppState = { phase: 'loading', toasts: [], settings: DEFAULTS, handleState: '' };
 const listeners = new Set<() => void>();
 const set = (p: Partial<AppState>) => {
   state = { ...state, ...p };
@@ -65,15 +74,23 @@ export async function boot(steal = false) {
 
 async function run() {
   const settings = { ...DEFAULTS, ...(await getKv<Partial<Settings>>('settings', {})) };
-  const saved = await getKv<{ secret: string; profile: Person } | null>('me', null);
+  const saved = await getKv<Saved | null>('me', null);
   set({ settings });
-  if (saved) begin(createIdentity(unb64(saved.secret)), saved.profile);
+  if (saved) begin(createIdentity(unb64(saved.secret)), saved.profile, saved.slot ?? 0, await getKv<number[]>('slots', []));
   else set({ phase: 'welcome' });
 }
 
-function begin(me: Identity, profile: Person) {
+function begin(me: Identity, profile: Person, slot: number, slots: number[]) {
   store = new Store(me, profile);
-  net = new Net(me, store);
+  net = new Net(me, store, slot, slots);
+  net.onHandle = (handleState) => set({ handleState });
+  net.onGone = () => void removeThisDevice();
+  // Another of my devices may have changed my name.
+  store.onProfile = (p) => {
+    if (JSON.stringify(p) === JSON.stringify(state.profile)) return;
+    set({ profile: p });
+    void saveProfile(p).then(() => net.sendProfile());
+  };
   net.onContact = (p) => toast(`${p.name} is now in your contacts`);
   store.onIncoming = (m) => void notify(m.by, preview(m), m.kind === 'mail' ? m.subj : undefined);
   net.start(state.settings);
@@ -87,16 +104,55 @@ export async function register(name: string, handle: string, team: string) {
   await setKv('me', { secret: b64(me.secret), profile });
   // Without this, a browser under storage pressure may delete the outbox.
   void navigator.storage?.persist?.();
-  begin(me, profile);
+  begin(me, profile, 0, []);
+  void store.nameDevice(0, deviceLabel());
+}
+
+/** Null means free, a string means taken, undefined means there is no way to tell right now. */
+export const handleOwner = (handle: string) => lookupHandle(handle.replace(/^@/, ''));
+export const hasServer = !!SERVER;
+
+/** Turns this new device into one more device of an existing account. */
+export async function adopt(j: Joined, snapshot?: Uint8Array) {
+  const me = createIdentity(unb64(j.secret));
+  let profile = cleanPerson({ ...j.profile, id: me.id });
+  if (snapshot) {
+    // The snapshot is the same document my devices share, so it merges like any update.
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, snapshot);
+    const p = doc.getMap('p').get('me');
+    if (Array.isArray(p)) profile = cleanPerson({ id: me.id, name: p[0], handle: p[1], team: p[2] });
+    await db.updates.add({ doc: selfId(me.id), u: snapshot });
+  }
+  await setKv('me', { secret: j.secret, profile, slot: j.slot } satisfies Saved);
+  void navigator.storage?.persist?.();
+  begin(me, profile, j.slot, [j.slot]);
+  await store.openSelf();
+  void store.nameDevice(j.slot, deviceLabel());
+}
+
+/** This device was removed from the account, so nothing of it may stay here. */
+export async function removeThisDevice() {
+  net.stop();
+  await db.delete();
+  location.hash = '';
+  location.reload();
+}
+
+async function saveProfile(profile: Person) {
+  const saved = await getKv<Saved | null>('me', null);
+  if (saved) await setKv('me', { ...saved, profile });
 }
 
 export async function updateProfile(name: string, handle: string, team: string) {
-  const saved = await getKv<{ secret: string; profile: Person } | null>('me', null);
   const profile = cleanPerson({ id: store.me.id, name, handle, team });
-  await setKv('me', { ...saved, profile });
+  const moved = profile.handle.toLowerCase() !== store.profile.handle.toLowerCase() || state.handleState === 'taken';
   store.profile = profile;
-  net.sendProfile();
   set({ profile });
+  await saveProfile(profile);
+  await store.putProfile(profile);
+  net.sendProfile();
+  if (moved) await net.claimHandle();
 }
 
 export async function saveSettings(p: Partial<Settings>) {
@@ -129,9 +185,19 @@ export async function addPerson(p: Person): Promise<boolean> {
     return false;
   }
   const old = await db.contacts.get(p.id);
-  await db.contacts.put({ addedAt: Date.now(), lastSeen: 0, ...(old ?? p), blocked: 0 });
+  await store.putContact({ ...(old ?? p), blocked: 0 });
   net.reach(p.id);
   return true;
+}
+
+export async function addByHandle(text: string): Promise<Person | undefined> {
+  const handle = text.trim().replace(/^@/, '');
+  const id = await handleOwner(handle);
+  if (id === undefined) return void toast('Couldn’t look that up. Check your internet connection.');
+  if (!isId(id)) return void toast(`Nobody uses @${handle}.`);
+  // Their real name arrives with their first reply or connection.
+  const p = (await db.contacts.get(id)) ?? cleanPerson({ id, name: handle, handle });
+  return (await addPerson(p)) ? p : undefined;
 }
 
 export async function acceptInvite() {
@@ -152,4 +218,11 @@ async function notify(from: string, text: string, subject?: string) {
   await reg?.showNotification(subject ? `${name}: ${subject}` : name, {
     body: text, icon: `${import.meta.env.BASE_URL}icon-192.png`, tag: from,
   });
+}
+
+function deviceLabel(): string {
+  const ua = navigator.userAgent;
+  const os = [['iPhone', 'iPhone'], ['iPad', 'iPad'], ['Android', 'Android'], ['Windows', 'Windows'], ['Mac', 'Mac'], ['CrOS', 'Chromebook']].find(([k]) => ua.includes(k));
+  const app = [['Edg/', 'Edge'], ['Firefox/', 'Firefox'], ['Chrome/', 'Chrome']].find(([k]) => ua.includes(k));
+  return `${os?.[1] ?? 'Linux'}, ${app?.[1] ?? 'Safari'}`;
 }

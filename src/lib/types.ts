@@ -9,6 +9,11 @@ export interface Contact extends Person {
   addedAt: number;
   lastSeen: number;
   blocked: 0 | 1;
+  /** Device numbers of this person. 0 is the first device. */
+  slots?: number[];
+  /** Which handle was checked with the server, and whether it really is theirs. */
+  checked?: string;
+  genuine?: boolean;
 }
 
 export interface Attachment {
@@ -20,7 +25,8 @@ export interface Attachment {
   dur?: number;
 }
 
-export type ConvKind = 'dm' | 'grp' | 'mail';
+/** 'self' is the private document that keeps one person's own devices alike. */
+export type ConvKind = 'dm' | 'grp' | 'mail' | 'self';
 
 /** The signed, immutable part of a chat message or a mail. */
 export interface Body {
@@ -70,6 +76,16 @@ export interface OutboxRow {
   to: string;
   doc: string;
   ts: number;
+}
+
+/** Changes in one document that one person may not have received yet. */
+export interface PostRow {
+  key: string; // `${doc}|${to}`
+  doc: string;
+  to: string;
+  dirty: 0 | 1;
+  rev: number;
+  sv?: Uint8Array;
 }
 
 export interface Draft {

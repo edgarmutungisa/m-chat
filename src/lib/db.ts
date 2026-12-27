@@ -1,5 +1,5 @@
 import Dexie, { type Table } from 'dexie';
-import type { Contact, Conv, Draft, MailState, MessageRow, OutboxRow } from './types';
+import type { Contact, Conv, Draft, MailState, MessageRow, OutboxRow, PostRow } from './types';
 
 export class MChatDB extends Dexie {
   kv!: Table<{ k: string; v: unknown }, string>;
@@ -10,6 +10,7 @@ export class MChatDB extends Dexie {
   /** Everything below is a queryable projection of the Yjs documents. */
   messages!: Table<MessageRow, string>;
   outbox!: Table<OutboxRow, string>;
+  posts!: Table<PostRow, string>;
   blobs!: Table<{ hash: string; blob: Blob }, string>;
   wants!: Table<{ hash: string; doc: string; mime: string }, string>;
   drafts!: Table<Draft, string>;
@@ -29,6 +30,7 @@ export class MChatDB extends Dexie {
       drafts: 'id, updatedAt',
       mail: 'tid',
     });
+    this.version(2).stores({ posts: 'key, dirty, doc, to' });
   }
 }
 

@@ -32,8 +32,7 @@ interface Thread {
 }
 
 const newDraft = (): Draft => ({ id: crypto.randomUUID(), to: [], cc: [], subj: '', html: '', att: [], updatedAt: 0 });
-const setState = async (tid: string, p: Partial<MailState>) =>
-  db.mail.put({ tid, archived: 0, labels: [], ...(await db.mail.get(tid)), ...p });
+const setState = (tid: string, p: Partial<MailState>) => store.putMail(tid, p);
 
 export function MailTab({ tid }: { tid?: string }) {
   const [folder, setFolder] = useState<Folder>('inbox');
@@ -98,7 +97,7 @@ export function MailTab({ tid }: { tid?: string }) {
                       <span className="block truncate text-sm text-muted">{htmlToText(d.html) || 'Empty draft'}</span></span>
                     <span className="text-xs text-muted">{when(d.updatedAt)}</span>
                   </button>
-                  <button className="icon-btn text-muted" aria-label="Delete draft" onClick={() => void db.drafts.delete(d.id)}><Trash2 size={18} /></button>
+                  <button className="icon-btn text-muted" aria-label="Delete draft" onClick={() => void store.dropDraft(d.id)}><Trash2 size={18} /></button>
                 </div>
               ))
             : shown.map((t) => {
@@ -228,7 +227,7 @@ function Compose({ initial, onClose }: { initial: Draft; onClose: () => void }) 
   // Drafts save themselves, so closing the app mid-sentence loses nothing.
   useEffect(() => {
     if (d === initial) return;
-    const t = setTimeout(() => !gone.current && void db.drafts.put({ ...d, updatedAt: Date.now() }), 400);
+    const t = setTimeout(() => !gone.current && void store.putDraft({ ...d, updatedAt: Date.now() }), 1500);
     return () => clearTimeout(t);
   }, [d, initial]);
 
@@ -236,9 +235,9 @@ function Compose({ initial, onClose }: { initial: Draft; onClose: () => void }) 
     gone.current = true;
     if (d !== initial) {
       const empty = !d.to.length && !d.subj && !htmlToText(d.html) && !d.att.length;
-      if (empty) await db.drafts.delete(d.id);
+      if (empty) await store.dropDraft(d.id);
       else {
-        await db.drafts.put({ ...d, updatedAt: Date.now() });
+        await store.putDraft({ ...d, updatedAt: Date.now() });
         toast('Saved in Drafts');
       }
     }
@@ -256,7 +255,7 @@ function Compose({ initial, onClose }: { initial: Draft; onClose: () => void }) 
       const html = cleanHtml(d.html);
       await store.sendMail({ to: await people(d.to), cc: await people(d.cc.filter((x) => !d.to.includes(x))), subj: d.subj.trim(), html, text: htmlToText(html), att: d.att, tid: d.tid, reply: d.reply });
       gone.current = true;
-      await db.drafts.delete(d.id);
+      if (await db.drafts.get(d.id)) await store.dropDraft(d.id);
       toast('Mail is on its way. If you’re offline, it waits in the Outbox.');
       onClose();
     } catch (e) {

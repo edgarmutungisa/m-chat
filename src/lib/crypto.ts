@@ -19,6 +19,11 @@ export const digest = (b: Uint8Array): string => hex(sha256(b));
 /** Network address. It is derived from the public key, so a relay never sees names or handles. */
 export const addressOf = (id: string): string => digest(utf8('mchat-addr|' + id)).slice(0, 40);
 
+/** Each extra device of one person has its own address, worked out from the same id. */
+export const slotAddress = (id: string, slot: number): string => addressOf(slot ? `${id}#${slot}` : id);
+
+export const selfId = (id: string): string => 'self:' + digest(utf8('mchat-self|' + id)).slice(0, 32);
+
 export const dmId = (a: string, b: string): string =>
   'dm:' + digest(utf8([a, b].sort().join('|'))).slice(0, 32);
 
@@ -50,12 +55,41 @@ export function sessionKeys(
   const peerPub = unb64(peerId);
   const ee = x25519.getSharedSecret(ephSecret, peerHello.subarray(33, 65));
   const ss = x25519.getSharedSecret(ed25519.utils.toMontgomerySecret(me.secret), ed25519.utils.toMontgomery(peerPub));
-  const iAmLow = compare(unb64(me.id), peerPub) < 0;
+  // Two devices of one person share an id, so their random hellos decide who is who.
+  const iAmLow = (compare(unb64(me.id), peerPub) || compare(myHello, peerHello)) < 0;
   const salt = sha256(iAmLow ? concat(myHello, peerHello) : concat(peerHello, myHello));
   const okm = hkdf(sha256, concat(ee, ss), salt, utf8('m-chat session v1'), 64) as Bytes;
   const low = okm.slice(0, 32);
   const high = okm.slice(32);
   return iAmLow ? { tx: low, rx: high } : { tx: high, rx: low };
+}
+
+/* ---------- sealed post ---------- */
+
+export const xSecret = (me: Identity): Bytes => ed25519.utils.toMontgomerySecret(me.secret) as Bytes;
+export const xPublic = (id: string): Bytes => ed25519.utils.toMontgomery(unb64(id)) as Bytes;
+
+export function x25519Pair() {
+  const secret = random(32);
+  return { secret, pub: x25519.getPublicKey(secret) as Bytes };
+}
+
+const postKey = (e: Uint8Array, s: Uint8Array, eph: Uint8Array, to: Uint8Array) =>
+  hkdf(sha256, concat(e, s), concat(eph, to), utf8('m-chat post v1'), 32);
+
+/** Seals data so only the holder of `to` can read it, and can tell who sent it. */
+export function sealTo(me: Identity, to: Uint8Array, data: Uint8Array): Bytes {
+  const eph = x25519Pair();
+  const key = postKey(x25519.getSharedSecret(eph.secret, to), x25519.getSharedSecret(xSecret(me), to), eph.pub, to);
+  // The key is used once, so a fixed nonce is safe.
+  return concat(unb64(me.id), eph.pub, seal(key, 0, data));
+}
+
+export function openSealed(secret: Uint8Array, box: Uint8Array): { from: string; data: Bytes } {
+  const from = b64(box.subarray(0, 32));
+  const eph = box.subarray(32, 64);
+  const key = postKey(x25519.getSharedSecret(secret, eph), x25519.getSharedSecret(secret, xPublic(from)), eph, x25519.getPublicKey(secret));
+  return { from, data: unseal(key, 0, box.subarray(64)) as Bytes };
 }
 
 function nonce(counter: number): Bytes {

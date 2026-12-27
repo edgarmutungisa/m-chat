@@ -1,18 +1,23 @@
 /*
  * Browser tests with real peers.   npm run build, then:
- *   CHROME="/path/to/chrome" node tests/e2e.mjs [hotspot|online|relay|pwa]
+ *   CHROME="/path/to/chrome" node tests/e2e.mjs [hotspot|online|relay|pwa|server]
+ * The server test needs its own build and the server's packages (cd server/cloud && npm install):
+ *   VITE_SERVER_URL=http://localhost:8791 npx vite build --outDir dist-server
+ * Set SERVER to test a deployed copy instead. Use a throwaway one: the handles it claims are permanent.
  * SHOTS=<folder> saves screenshots. URL=<address> tests a deployed copy.
  */
 import { spawn } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import puppeteer from 'puppeteer-core';
 import { preview } from 'vite';
 
 const which = process.argv[2] ?? 'hotspot';
-const port = { hotspot: 4181, online: 4182, relay: 4183, pwa: 4184 }[which];
+const port = { hotspot: 4181, online: 4182, relay: 4183, pwa: 4184, server: 4185 }[which];
 const shots = process.env.SHOTS;
 if (shots) mkdirSync(shots, { recursive: true });
-let server = process.env.URL ? undefined : await preview({ preview: { port, strictPort: true }, logLevel: 'error' });
+let server = process.env.URL ? undefined : await preview({ build: { outDir: process.env.DIST ?? (which === 'server' ? 'dist-server' : 'dist') }, preview: { port, strictPort: true }, logLevel: 'error' });
 const URL_ = process.env.URL ?? `http://localhost:${port}/m-chat/`;
 const offlineWorld = which !== 'online' && !process.env.URL;
 
@@ -22,7 +27,7 @@ const browser = await puppeteer.launch({
   args: [
     '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required',
     // Every hostname except this machine fails, so nothing can quietly lean on the internet.
-    ...(offlineWorld ? ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'] : []),
+    ...(offlineWorld ? ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1' + (process.env.SERVER ? `, EXCLUDE ${new URL(process.env.SERVER).hostname}` : '')] : []),
   ],
 });
 let n = 0;
@@ -37,11 +42,12 @@ const until = async (name, page, fn, ...args) => {
     ok(name, true, `${((Date.now() - t) / 1000).toFixed(1)}s`);
   } catch {
     ok(name, false, JSON.stringify(await page.evaluate(() => document.body.innerText.slice(0, 400))));
+    await page.bringToFront();
     if (shots) await page.screenshot({ path: `${shots}/fail-${which}-${++n}.png` });
     throw new Error('stopped at: ' + name);
   }
 };
-const shot = async (page, name) => shots && (await page.screenshot({ path: `${shots}/${name}.png` }));
+const shot = async (page, name) => shots && (await page.bringToFront(), await page.screenshot({ path: `${shots}/${name}.png` }));
 const press = (page, text) =>
   page.evaluate((t) => {
     const all = [...document.querySelectorAll('button, a')].filter((b) => b.offsetParent || b.closest('dialog'));
@@ -52,11 +58,7 @@ const press = (page, text) =>
 const has = (t) => document.body.innerText.includes(t);
 const statusHas = (t) => document.querySelector('[data-testid=status]')?.innerText.includes(t);
 
-async function person(name, { url = URL_, width = 390, height = 844 } = {}) {
-  const ctx = await browser.createBrowserContext();
-  const page = await ctx.newPage();
-  page.on('pageerror', (e) => ok(`${name}: no page error`, false, e.message));
-  await page.setViewport({ width, height, deviceScaleFactor: 1, isMobile: width < 700, hasTouch: width < 700 });
+async function fakeCamera(page) {
   // The camera shows whatever QR code the test holds in front of it.
   await page.evaluateOnNewDocument(() => {
     const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -77,8 +79,19 @@ async function person(name, { url = URL_, width = 390, height = 844 } = {}) {
       return out;
     };
   });
+}
+async function blank({ url = URL_, width = 390, height = 844, name = 'new device' } = {}) {
+  const ctx = await browser.createBrowserContext();
+  const page = await ctx.newPage();
+  page.on('pageerror', (e) => ok(`${name}: no page error`, false, e.message));
+  await page.setViewport({ width, height, deviceScaleFactor: 1, isMobile: width < 700, hasTouch: width < 700 });
+  await fakeCamera(page);
   await page.goto(url);
   await page.waitForSelector('form input');
+  return page;
+}
+async function person(name, opts = {}) {
+  const page = await blank({ ...opts, name });
   if (name === 'Amina') await shot(page, '1-welcome');
   const [a, b, c] = await page.$$('form input');
   await a.type(name);
@@ -310,6 +323,176 @@ async function relay() {
   }
 }
 
+async function mailServer() {
+  const store = mkdtempSync(join(tmpdir(), 'mchat-'));
+  const p = process.env.SERVER ? undefined : spawn(process.execPath, ['node_modules/wrangler/bin/wrangler.js', 'dev', '--port', '8791', '--persist-to', store,
+    '--var', `ORIGINS:http://localhost:${port}`, '--show-interactive-dev-session=false'], { cwd: 'server/cloud', stdio: ['ignore', 'pipe', 'pipe'] });
+  let log = p ? '' : 'Ready on ' + process.env.SERVER;
+  p?.stdout.on('data', (d) => (log += d));
+  p?.stderr.on('data', (d) => (log += d));
+  const reopen = async (page) => {
+    const next = await page.browserContext().newPage();
+    next.on('pageerror', (e) => ok('no page error', false, e.message));
+    await next.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+    await fakeCamera(next);
+    await page.close();
+    await next.goto(URL_);
+    await next.waitForSelector('[data-testid=status]');
+    return next;
+  };
+  try {
+    for (let i = 0; i < 60 && !/Ready on/.test(log); i++) await new Promise((r) => setTimeout(r, 500));
+    ok('server starts', /Ready on/.test(log), /Ready on/.test(log) ? '' : log.slice(-600));
+    let a = await person('Amina');
+    await until('reaches the server', a, statusHas, '🟢 Online');
+
+    // Handles
+    let b = await blank({ name: 'Brian' });
+    const [n1, n2] = await b.$$('form input');
+    await n1.type('Brian');
+    await n2.type('AMINA');
+    await press(b, 'Start messaging');
+    await until('a taken handle is refused, whatever its capitals', b, has, 'already uses @AMINA');
+    await n2.evaluate((e) => (e.focus(), e.select()));
+    await n2.type('brian');
+    await press(b, 'Start messaging');
+    await until('Brian joins', b, statusHas, '🟢 Online');
+    await new Promise((r) => setTimeout(r, 1500));
+
+    // Delivery while the other person is away
+    const bHome = await b.browserContext().newPage(); // keeps his browser profile alive
+    await b.close();
+    await go(a, '#/people');
+    await a.waitForSelector('[aria-label="Add someone by handle"]');
+    await a.type('[aria-label="Add someone by handle"]', '@brian');
+    await press(a, 'Add');
+    await a.waitForSelector('textarea');
+    await say(a, 'Sent while you were away');
+    await until('shows one check once the server has it', a, () => [...document.querySelectorAll('[data-status]')].at(-1)?.dataset.status === '1');
+    let aHome = await a.browserContext().newPage();
+    await a.close();
+    b = await reopen(bHome);
+    await until('Brian gets it with Amina gone', b, has, 'Sent while you were away');
+    await b.evaluate(() => document.querySelector('section .row').click());
+    await b.waitForSelector('textarea');
+    await say(b, 'And I replied while you were');
+    await until('his reply is accepted', b, () => [...document.querySelectorAll('[data-status]')].at(-1)?.dataset.status === '1');
+    a = await reopen(aHome);
+    await until('Amina gets the reply', a, has, 'And I replied while you were');
+    await a.evaluate(() => document.querySelector('section .row').click());
+    await until('and sees hers was read', a, () => document.querySelector('[data-status]')?.dataset.status === '3');
+    await go(a, '#/people');
+    await until('Brian’s handle is confirmed as his', a, () => !!document.querySelector('[aria-label="This handle is theirs"]'));
+
+    // A second device
+    const pc = await blank({ width: 1200, height: 800, name: 'Amina PC' });
+    await press(pc, 'I already have an account');
+    await pc.waitForSelector('[data-testid=link-code]');
+    await new Promise((r) => setTimeout(r, 500));
+    await shot(pc, '8-join');
+    a.on('dialog', (d) => d.accept());
+    await press(a, 'Settings');
+    await a.waitForFunction(() => [...document.querySelectorAll('dialog button')].some((x) => x.innerText.includes('Link a device') && !x.disabled));
+    await press(a, 'Link a device');
+    await a.waitForSelector('[aria-label="Paste its code"]');
+    await a.type('[aria-label="Paste its code"]', 'nonsense');
+    await a.keyboard.press('Enter');
+    await new Promise((r) => setTimeout(r, 400));
+    ok('a wrong pasted code leaves the screen open', (await a.$$('dialog[open]')).length === 2);
+    const link = await pc.evaluate(() => document.querySelector('canvas').toDataURL());
+    await a.evaluate(async (d) => {
+      const i = new Image();
+      i.src = d;
+      await i.decode();
+      window.__qr = i;
+    }, link);
+    await until('PC signs in from the phone’s scan', pc, statusHas, '🟢 Online');
+    await until('old chats appear on the PC', pc, has, 'And I replied while you were');
+    await pc.evaluate(() => document.querySelector('section .row').click());
+    await until('with the full history', pc, has, 'Sent while you were away');
+    await say(pc, 'Typed on the PC');
+    await until('Brian gets the PC message', b, has, 'Typed on the PC');
+    await go(a, '#/chats');
+    await a.reload();
+    await until('the phone shows it too', a, has, 'You: Typed on the PC');
+    await say(b, 'Reaches both');
+    await until('PC receives', pc, has, 'Reaches both');
+    await until('phone receives', a, has, 'Reaches both');
+    await until('reading on the PC clears the phone’s unread count', a, () => !document.querySelector('section .row .bg-read'));
+    await shot(pc, '9-pc');
+
+    // Lost phone
+    await go(a, '#/people');
+    await a.waitForSelector('[aria-label="Settings"]');
+    await press(a, 'Settings');
+    await a.waitForFunction(() => [...document.querySelectorAll('dialog li')].length === 2);
+    await shot(a, '10-devices');
+    await press(a, 'Recovery code');
+    await a.waitForSelector('[data-testid=recovery]');
+    const code = await a.$eval('[data-testid=recovery]', (e) => e.innerText);
+    const fresh = await blank({ name: 'New phone' });
+    await press(fresh, 'I already have an account');
+    await fresh.waitForSelector('input.font-mono');
+    await fresh.type('input.font-mono', code.toLowerCase());
+    await press(fresh, 'Recover account');
+    await until('the recovery code signs a new phone in', fresh, statusHas, '🟢 Online');
+    await go(fresh, '#/people');
+    await until('with contacts', fresh, () => document.body.innerText.includes('Brian') && document.body.innerText.includes('Amina'));
+    await go(fresh, '#/chats');
+    await until('and chats', fresh, has, 'Reaches both');
+
+    // Removing a device
+    await a.reload();
+    await a.waitForSelector('[aria-label="Settings"]');
+    await press(a, 'Settings');
+    await a.waitForFunction(() => [...document.querySelectorAll('dialog li button')].some((x) => !x.disabled));
+    await a.evaluate(() => document.querySelector('dialog li button').click());
+    await until('a removed PC is signed out', pc, has, 'Start messaging');
+    ok('and its data erased', await pc.evaluate(async () => !(await indexedDB.databases()).length || !document.body.innerText.includes('Reaches both')));
+
+    // Every device lost, with a message on the way that none of them ever received
+    const long = 'x'.repeat(250_000);
+    await b.evaluate((t) => {
+      const box = document.querySelector('textarea');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, t);
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    }, long);
+    await press(b, 'Send');
+    await until('a very long message is delivered in parts', a, async (n) => {
+      const r = await new Promise((done) => (indexedDB.open('m-chat').onsuccess = (e) => done(e.target.result)));
+      const all = await new Promise((done) => (r.transaction('messages').objectStore('messages').getAll().onsuccess = (e) => done(e.target.result)));
+      r.close();
+      return all.some((m) => m.text.length === n);
+    }, long.length);
+    for (const p of [a, fresh, pc]) await p.browserContext().close();
+    await new Promise((r) => setTimeout(r, 500));
+    await say(b, 'Did you find your phone?');
+    await until('Brian’s message waits on the server', b, () => [...document.querySelectorAll('[data-status]')].at(-1)?.dataset.status === '1');
+    const last = await blank({ name: 'Replacement phone' });
+    await press(last, 'I already have an account');
+    await last.waitForSelector('input.font-mono');
+    await last.type('input.font-mono', code);
+    await press(last, 'Recover account');
+    await until('a replacement phone gets the message its lost one never did', last, has, 'Did you find your phone?');
+    await last.evaluate(() => document.querySelector('section .row').click());
+    await until('and the older history comes back from Brian', last, has, 'Sent while you were away');
+    await say(last, 'I did, thanks');
+    await until('and the chat carries on', b, has, 'I did, thanks');
+    if (/Error|exception/i.test(log)) console.log(log.split('\n').filter((l) => /error|exception/i.test(l)).slice(0, 5).join('\n'));
+  } catch (e) {
+    console.log(log.slice(log.indexOf('Ready on')).slice(-2500));
+    throw e;
+  } finally {
+    p?.kill();
+    await new Promise((r) => setTimeout(r, 800));
+    try {
+      rmSync(store, { recursive: true, force: true });
+    } catch {
+      /* the server may still be letting go of its files */
+    }
+  }
+}
+
 async function pwa() {
   const a = await person('Amina');
   const m = await a.evaluate(async () => {
@@ -345,9 +528,12 @@ async function pwa() {
 }
 
 try {
-  await { hotspot, online, relay, pwa }[which]();
+  await { hotspot, online, relay, pwa, server: mailServer }[which]();
 } catch (e) {
   console.log('STOP ', e.message);
+  for (const c of browser.browserContexts())
+    for (const p of await c.pages())
+      console.log('  page:', await p.evaluate(() => location.hash + ' ' + document.body.innerText.replace(/\s+/g, ' ').slice(0, 400)).catch(() => 'unreadable'));
   process.exitCode = 1;
 } finally {
   await browser.close();

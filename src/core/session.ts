@@ -37,6 +37,8 @@ interface Job {
 
 export class Session {
   peerId = '';
+  /** Which of the peer's devices this is. Known once their profile arrives. */
+  slot = 0;
   ready = false;
   closed = false;
   lastRecv = Date.now();
@@ -162,7 +164,7 @@ export class Session {
   private onHello(d: Uint8Array) {
     if (this.keys) return;
     const id = b64(d.subarray(1, 33));
-    if (id === this.me.id || (this.expectId && id !== this.expectId)) return this.close();
+    if (this.expectId && id !== this.expectId) return this.close();
     this.peerId = id;
     this.keys = sessionKeys(this.me, this.eph.secret, id, this.hello, d);
     void this.send({ t: 'profile', ...this.profile() });
