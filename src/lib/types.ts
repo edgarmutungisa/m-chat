@@ -43,6 +43,10 @@ export interface Body {
   to?: string[];
   cc?: string[];
   tid?: string;
+  /** Passed on from another chat. */
+  fwd?: true;
+  /** The author withdrew this message; only this note is left. */
+  del?: true;
 }
 
 /** 0 queued on this device, 1 sent, 2 delivered to everyone, 3 read by everyone. */
@@ -57,6 +61,8 @@ export interface MessageRow extends Body {
   seen: Record<string, number>;
   reactions: Record<string, string>;
   hashes: string[];
+  /** Deleted for everyone by its author, or only hidden on my own devices. */
+  gone?: 'all' | 'me';
 }
 
 export interface Conv {

@@ -117,6 +117,21 @@ const say = async (page, text) => {
 const go = (page, h) => page.evaluate((x) => (location.hash = x), h);
 const lastStatus = (page) => page.evaluate(() => [...document.querySelectorAll('[data-status]')].at(-1)?.dataset.status);
 
+/** Opens the menu of the message with this text, then presses each named item. */
+async function menu(page, text, ...items) {
+  await page.waitForFunction((t) => [...document.querySelectorAll('[data-msg]')].some((x) => x.innerText.includes(t)), {}, text);
+  await page.evaluate((t) => [...document.querySelectorAll('[data-msg]')].findLast((x) => x.innerText.includes(t)).querySelector('[aria-label="Message options"]').click(), text);
+  await choose(page, ...items);
+}
+async function choose(page, ...items) {
+  for (const i of items) {
+    const find = (t) => [...document.querySelectorAll('dialog.menu[open] button')].find((x) => x.innerText.trim() === t);
+    await page.waitForFunction(find, {}, i);
+    await page.evaluate((t) => [...document.querySelectorAll('dialog.menu[open] button')].find((x) => x.innerText.trim() === t).click(), i);
+  }
+}
+const hasNot = (t) => !document.body.innerText.includes(t);
+
 async function pair(a, b, delay = 0) {
   await a.click('[data-testid=status]');
   await press(a, 'Show my code');
@@ -148,13 +163,13 @@ async function hotspot() {
   await until('B sees the message', b, has, 'No data, no problem');
   await until('read (blue check)', a, () => [...document.querySelectorAll('[data-status]')].at(-1)?.dataset.status === '3');
 
-  await b.evaluate(() => document.querySelector('[aria-label="React or reply"]').click());
+  await b.evaluate(() => document.querySelector('[aria-label="Message options"]').click());
   await b.waitForSelector('[aria-label="React 👍"]');
   await press(b, 'React 👍');
   await until('reaction reaches A', a, () => !!document.querySelector('[aria-label^="👍 from"]'));
 
-  await b.evaluate(() => document.querySelector('[aria-label="React or reply"]').click());
-  await b.waitForSelector('[aria-label="Reply"]');
+  await b.evaluate(() => document.querySelector('[aria-label="Message options"]').click());
+  await b.waitForSelector('dialog.menu[open]');
   await press(b, 'Reply');
   await say(b, 'Replying over the hotspot');
   await until('reply arrives with its quote', a, () => document.body.innerText.includes('Replying over the hotspot') && document.body.innerText.split('No data, no problem').length > 2);
@@ -253,6 +268,53 @@ async function hotspot() {
   await press(b, 'Open chat');
   await until('B gets the queued message', b, has, 'Written with the radios off');
   ok('exactly once', (await b.evaluate(() => document.querySelector('[data-testid=messages]').innerText.split('Written with the radios off').length - 1)) === 1);
+
+  // The message menu, opened the way a thumb does it
+  await press(a, 'Open chat');
+  await a.waitForSelector('textarea');
+  await say(a, 'Typed this by mistake');
+  await until('B has the message', b, has, 'Typed this by mistake');
+  const spot = await a.evaluate(() => {
+    const r = [...document.querySelectorAll('[data-msg]')].at(-1).querySelector('.bubble').getBoundingClientRect();
+    return [r.x + r.width / 2, r.y + r.height / 2];
+  });
+  await a.touchscreen.touchStart(...spot);
+  await new Promise((r) => setTimeout(r, 150));
+  await a.touchscreen.touchEnd();
+  await new Promise((r) => setTimeout(r, 600));
+  ok('a quick tap does not open the menu', !(await a.$('dialog.menu[open]')));
+  await a.touchscreen.touchStart(...spot);
+  await new Promise((r) => setTimeout(r, 700));
+  await a.touchscreen.touchEnd();
+  await new Promise((r) => setTimeout(r, 200));
+  ok('pressing and holding opens it', !!(await a.$('dialog.menu[open]')));
+  ok('it fits on the screen', await a.evaluate(() => {
+    const r = document.querySelector('dialog.menu').getBoundingClientRect();
+    return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+  }));
+  await shot(a, '13-menu');
+  await choose(a, 'Delete');
+  await shot(a, '14-delete');
+  await choose(a, 'Delete for everyone');
+  await until('text deleted for everyone disappears from B', b, () => !document.body.innerText.includes('Typed this by mistake') && document.body.innerText.includes('This message was deleted'));
+  await until('and from A', a, () => !document.body.innerText.includes('Typed this by mistake') && document.body.innerText.includes('You deleted this message'));
+  await menu(b, 'Written with the radios off', 'Delete', 'Delete for me');
+  await until('text deleted for me disappears from B', b, hasNot, 'Written with the radios off');
+  await new Promise((r) => setTimeout(r, 1000));
+  ok('but A still has it', await a.evaluate(has, 'Written with the radios off'));
+  await b.evaluate(() => [...document.querySelectorAll('[data-msg]')].find((x) => x.querySelector('a[download="report.pdf"]')).querySelector('[aria-label="Message options"]').click());
+  await choose(b, 'Forward');
+  await b.waitForSelector('dialog[open] li input[type=checkbox]');
+  await b.evaluate(() => document.querySelector('dialog[open] li input[type=checkbox]').click());
+  await shot(b, '15-forward');
+  await b.evaluate(() => [...document.querySelectorAll('dialog[open] button')].find((x) => x.innerText.trim() === 'Forward').click());
+  await until('a forwarded photo and file arrive, marked as forwarded', a, () => {
+    const m = [...document.querySelectorAll('[data-msg]')].at(-1);
+    return m.innerText.includes('Forwarded') && !!m.querySelector('a[download="report.pdf"]') && !!m.querySelector('img');
+  });
+  await menu(a, 'Replying over the hotspot', 'Reply');
+  await say(a, 'Reply from the menu');
+  await until('reply from the menu works', b, has, 'Reply from the menu');
 }
 
 async function online() {
@@ -452,6 +514,17 @@ async function mailServer() {
     await until('phone receives', a, has, 'Reaches both');
     await until('reading on the PC clears the phone’s unread count', a, () => !document.querySelector('section .row .bg-read'));
     await shot(pc, '9-pc');
+
+    // Deleting on one device
+    await say(b, 'Only hidden for Amina');
+    await until('PC has it', pc, has, 'Only hidden for Amina');
+    await until('phone has it', a, has, 'Only hidden for Amina');
+    await menu(pc, 'Only hidden for Amina', 'Delete', 'Delete for me');
+    await until('deleting for me on the PC clears it there', pc, () => ![...document.querySelectorAll('[data-msg]')].some((x) => x.innerText.includes('Only hidden')));
+    await until('and on the phone', a, hasNot, 'Only hidden for Amina');
+    ok('but not for Brian', await b.evaluate(has, 'Only hidden for Amina'));
+    await menu(pc, 'Typed on the PC', 'Delete', 'Delete for everyone');
+    await until('deleting for everyone reaches Brian through the server', b, () => !document.body.innerText.includes('Typed on the PC') && document.body.innerText.includes('This message was deleted'));
 
     // Lost phone
     await go(a, '#/people');

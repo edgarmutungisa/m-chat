@@ -1,5 +1,6 @@
 import * as Y from 'yjs';
 import { db } from '../lib/db';
+import { deleteFiles, stillNeeded } from './files';
 import { digest, dmId, isId, mailDocId, selfId, sign, verify, type Identity } from '../lib/crypto';
 import type { Attachment, Body, Contact, Conv, ConvKind, Draft, MailState, MessageRow, Person, Status } from '../lib/types';
 
@@ -8,10 +9,12 @@ import type { Attachment, Body, Contact, Conv, ConvKind, Draft, MailState, Messa
  *   m  message id            -> [signed JSON, signature]
  *   r  `${message}|${user}`  -> 1 delivered, 2 read
  *   e  `${message}|${user}`  -> emoji ('' once removed)
+ *   x  message id            -> [signed JSON, signature]      (deleted for everyone)
  *   u  user id               -> [name, handle, team, left?]   (groups and mail)
  *   i  'title'               -> string                        (groups)
  * My own devices also share one private document with:
  *   c  contacts   l  mail labels and archive   d  drafts   p  profile   v  device names
+ *   h  messages deleted only for me
  * Merging is idempotent, so a message that arrives over several routes, or is
  * re-sent from the outbox, still exists exactly once.
  */
@@ -74,12 +77,13 @@ export class Store {
     doc.getMap('m').observe(touched);
     doc.getMap('r').observe(touched);
     doc.getMap('e').observe(touched);
+    doc.getMap('x').observe(touched);
     const info = (e: Y.YMapEvent<unknown>) => {
       void this.queue(id, () => this.projectConv(id, doc));
       if (e.transaction.local) void this.queue(id, () => this.markDirty(id));
     };
     if (id === this.selfDoc) {
-      for (const k of ['c', 'l', 'd', 'p', 'v']) {
+      for (const k of ['c', 'l', 'd', 'p', 'v', 'h']) {
         doc.getMap(k).observe((e) => {
           const keys = [...e.keysChanged].map(String);
           void this.queue(id, () => this.projectSelf(doc, k, keys));
@@ -93,8 +97,9 @@ export class Store {
 
     // If the app was killed between saving an update and projecting it, catch up now.
     const have = await db.messages.where('doc').equals(id).count();
-    if (have !== doc.getMap('m').size) {
-      void this.queue(id, () => this.project(id, doc, new Set(doc.getMap('m').keys())));
+    const all = new Set([...doc.getMap('m').keys(), ...doc.getMap('x').keys()]);
+    if (have !== all.size) {
+      void this.queue(id, () => this.project(id, doc, all));
     }
     return doc;
   }
@@ -115,7 +120,11 @@ export class Store {
     await db.updates.add({ doc: id, u });
     const n = (this.sinceCompact.get(id) ?? 0) + 1;
     this.sinceCompact.set(id, n);
-    if (n < COMPACT_AFTER) return;
+    if (n >= COMPACT_AFTER) await this.compact(id, doc);
+  }
+
+  /** Replaces the saved history with its result, which also erases deleted text from disk. */
+  private async compact(id: string, doc: Y.Doc) {
     await db.transaction('rw', db.updates, async () => {
       await db.updates.where('doc').equals(id).delete();
       await db.updates.add({ doc: id, u: Y.encodeStateAsUpdate(doc) });
@@ -178,33 +187,48 @@ export class Store {
     const M = doc.getMap('m');
     const R = doc.getMap('r');
     const E = doc.getMap('e');
+    const X = doc.getMap('x');
+    const hidden = (await this.open(this.selfDoc)).getMap('h');
     const fresh: MessageRow[] = [];
+    const dropped: string[] = [];
+    let erasedAny = false;
     for (const msgId of ids) {
       const old = await db.messages.get(msgId);
       if (old && old.doc !== id) continue;
-      const body: Body | undefined = old ?? this.readBody(id, doc, msgId, M.get(msgId));
+      const note = this.readBody(id, doc, msgId, X.get(msgId));
+      const body: Body | undefined = old ?? this.readBody(id, doc, msgId, M.get(msgId)) ?? (note?.del ? note : undefined);
       if (!body) continue;
+      // Only the author's own signed note counts, whoever delivered it.
+      const erased = old?.gone === 'all' || !!body.del || (!!note?.del && note.by === body.by);
+      const gone = hidden.has(msgId) ? 'me' : erased ? 'all' : undefined;
       const mine = body.by === this.me.id;
       const seen: Record<string, number> = {};
       const reactions: Record<string, string> = {};
       for (const uid of new Set([...conv.memberIds, ...(old?.rcpt ?? [])])) {
         const r = R.get(`${msgId}|${uid}|read`) ? 2 : R.get(`${msgId}|${uid}`);
         if (r === 1 || r === 2) seen[uid] = r;
-        const e = E.get(`${msgId}|${uid}`);
+        const e = gone ? '' : E.get(`${msgId}|${uid}`);
         if (typeof e === 'string' && e && e.length <= 16) reactions[uid] = e;
       }
       const rcpt = old?.rcpt ?? conv.memberIds.filter((x) => x !== body.by);
+      // A file I hid may still have to reach the others, so it stays until they have it.
+      const keep = !gone || (!erased && (await stillNeeded({ mine: mine ? 1 : 0, rcpt, att: body.att })).length > 0);
+      const att = keep ? body.att : [];
+      if (!keep) dropped.push(...(old?.hashes ?? []));
+      if (gone && (!old?.gone || (!keep && old.hashes.length))) erasedAny = true;
       const row: MessageRow = {
         ...body,
+        ...(gone ? { gone, text: '', html: undefined, subj: undefined, reply: undefined } : {}),
+        att,
         at: old?.at ?? Math.min(body.ts, Date.now()),
         mine: mine ? 1 : 0,
-        unread: mine || seen[this.me.id] === 2 ? 0 : 1,
+        unread: mine || gone || seen[this.me.id] === 2 ? 0 : 1,
         status: mine ? statusOf(old?.status ?? (remote ? 1 : 0), // written on my other device, which sent it
            rcpt.filter((x) => conv.memberIds.includes(x)), seen) : 0,
         rcpt,
         seen,
         reactions,
-        hashes: body.att.map((a) => a.hash),
+        hashes: att.map((a) => a.hash),
       };
       await db.transaction('rw', db.messages, db.outbox, async () => {
         // The status may have advanced to "sent" while this ran.
@@ -219,10 +243,15 @@ export class Store {
       });
       if (!old) fresh.push(row);
     }
+    if (erasedAny) {
+      await this.compact(id, doc);
+      await this.dropUnused(dropped);
+      await this.refreshLast(id);
+    }
     if (!fresh.length) return;
 
-    const last = fresh.reduce((a, b) => (b.at >= a.at ? b : a));
-    if (last.at >= conv.lastAt) {
+    const last = fresh.filter((m) => !m.gone).reduce<MessageRow | undefined>((a, b) => (a && a.at > b.at ? a : b), undefined);
+    if (last && last.at >= conv.lastAt) {
       await db.convs.update(id, { lastAt: last.at, lastText: preview(last), lastBy: last.by });
     }
     let want = false;
@@ -237,7 +266,20 @@ export class Store {
     const incoming = fresh.filter((m) => !m.mine);
     const unacked = incoming.filter((m) => !R.get(`${m.id}|${this.me.id}`));
     if (unacked.length) doc.transact(() => unacked.forEach((m) => R.set(`${m.id}|${this.me.id}`, 1)));
-    unacked.forEach((m) => this.onIncoming?.(m));
+    unacked.forEach((m) => m.gone || this.onIncoming?.(m));
+  }
+
+  /** Deletes files that no message uses any more. */
+  private async dropUnused(hashes: string[]) {
+    const unused = [];
+    for (const h of new Set(hashes)) if (!(await db.messages.where('hashes').equals(h).count())) unused.push(h);
+    if (unused.length) await deleteFiles(unused);
+  }
+
+  /** The chat list shows the latest message that is still there. */
+  private async refreshLast(id: string) {
+    const last = await db.messages.where('[doc+at]').between([id, 0], [id, Infinity]).reverse().filter((m) => m.gone !== 'me').first();
+    await db.convs.update(id, last ? { lastAt: last.at, lastText: preview(last), lastBy: last.by } : { lastText: '', lastBy: '' });
   }
 
   /** Accepts a message only if it is well formed and signed by a member of this conversation. */
@@ -277,7 +319,7 @@ export class Store {
       if (!P.has('me')) P.set('me', packPerson(this.profile));
     });
     await this.settled(this.selfDoc);
-    for (const k of ['c', 'l', 'd', 'p']) await this.projectSelf(doc, k, [...doc.getMap(k).keys()]);
+    for (const k of ['c', 'l', 'd', 'p', 'h']) await this.projectSelf(doc, k, [...doc.getMap(k).keys()]);
   }
 
   private async setSelf(map: string, key: string, value: unknown) {
@@ -300,6 +342,11 @@ export class Store {
       } else if (map === 'd') {
         if (typeof v === 'string' && v) await db.drafts.put({ ...(JSON.parse(v) as Draft), id: k });
         else await db.drafts.delete(k);
+      } else if (map === 'h') {
+        const m = await db.messages.get(k);
+        if (!m || m.gone === 'me') continue;
+        const chat = await this.open(m.doc);
+        void this.queue(m.doc, () => this.project(m.doc, chat, new Set([k]), true));
       } else if (map === 'p' && Array.isArray(v)) {
         this.profile = cleanPerson({ id: this.me.id, name: v[0], handle: v[1], team: v[2] });
         this.onProfile?.(this.profile);
@@ -457,6 +504,30 @@ export class Store {
     E.set(key, E.get(key) === emoji ? '' : emoji);
   }
 
+  forward(m: MessageRow, to: string) {
+    return this.append(to, { kind: 'chat', text: m.text, att: m.att, fwd: true });
+  }
+
+  /** Withdraws one of my messages. A signed note takes its place, so nobody else can do this in my name. */
+  async deleteForAll(m: MessageRow) {
+    if (!m.mine) return;
+    const doc = await this.open(m.doc);
+    const body: Body = { id: m.id, doc: m.doc, by: this.me.id, ts: m.ts, kind: m.kind, text: '', att: [], del: true };
+    const json = JSON.stringify(body);
+    doc.transact(() => {
+      doc.getMap('x').set(m.id, [json, sign(this.me, json)]);
+      doc.getMap('m').delete(m.id);
+    });
+    await this.settled(m.doc);
+  }
+
+  /** Hides a message on my own devices. Everyone else still has it. */
+  async hide(id: string) {
+    await this.setSelf('h', id, 1);
+    const m = await db.messages.get(id);
+    if (m) await this.settled(m.doc);
+  }
+
   async markRead(id: string) {
     const rows = await db.messages.where('[doc+unread]').equals([id, 1]).toArray();
     if (!rows.length) return;
@@ -571,7 +642,8 @@ export function statusOf(old: Status, rcpt: string[], seen: Record<string, numbe
   return old >= 1 || s.some((x) => x > 0) ? 1 : 0;
 }
 
-export function preview(m: Pick<Body, 'text' | 'att' | 'subj'>): string {
+export function preview(m: Pick<MessageRow, 'text' | 'att' | 'subj' | 'gone'>): string {
+  if (m.gone) return 'This message was deleted';
   const a = m.att[0];
   const label = a ? (a.kind === 'voice' ? 'Voice note' : a.kind === 'image' ? 'Photo' : a.name) : '';
   return (m.text || label || m.subj || '').replace(/\s+/g, ' ').slice(0, 140);

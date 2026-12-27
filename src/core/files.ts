@@ -1,5 +1,5 @@
 import { db } from '../lib/db';
-import type { Attachment } from '../lib/types';
+import type { Attachment, MessageRow } from '../lib/types';
 
 /** One photo, voice note or file saved on this device. */
 export interface SavedFile {
@@ -23,6 +23,14 @@ export async function noteGiven(hash: string, to: string) {
   });
 }
 
+/** Files in a message of mine that someone may still have to fetch from me. */
+export async function stillNeeded(m: Pick<MessageRow, 'mine' | 'rcpt' | 'att'>): Promise<string[]> {
+  if (!m.mine) return [];
+  const hashes = m.att.map((a) => a.hash);
+  const given = await db.kv.bulkGet(hashes.map((h) => `given|${h}`));
+  return hashes.filter((_, i) => m.rcpt.some((id) => !((given[i]?.v as string[] | undefined) ?? []).includes(id)));
+}
+
 const inDrafts = async () => new Set((await db.drafts.toArray()).flatMap((d) => d.att.map((a) => a.hash)));
 
 /** Everything that can be deleted. Files in an unsent draft are left out. */
@@ -32,11 +40,11 @@ export async function savedFiles(): Promise<{ files: SavedFile[]; total: number 
   await db.blobs.each((b) => void sizes.set(b.hash, b.blob.size));
   const files = new Map<string, SavedFile>();
   for (const m of await db.messages.where('hashes').anyOf([...sizes.keys()]).distinct().toArray()) {
+    const wanted = await stillNeeded(m);
     for (const a of m.att) {
       const size = sizes.get(a.hash);
       if (size === undefined || drafts.has(a.hash)) continue;
-      const given = m.mine ? (((await db.kv.get(`given|${a.hash}`))?.v as string[] | undefined) ?? []) : [];
-      const needed = !!m.mine && m.rcpt.some((id) => !given.includes(id));
+      const needed = wanted.includes(a.hash);
       const old = files.get(a.hash);
       files.set(a.hash, {
         hash: a.hash, name: a.name, kind: a.kind, size,

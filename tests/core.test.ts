@@ -224,6 +224,86 @@ describe('store', () => {
     expect(await orderAgain(orphan.hash)).toBe(false);
   });
 
+  const note = (doc: string, id: string, by: Identity, signer = by) => {
+    const json = JSON.stringify({ id, doc, by: by.id, ts: 1, kind: 'chat', text: '', att: [], del: true });
+    return [json, sign(signer, json)];
+  };
+  const row = async (id: string) => (await db.messages.get(id))!;
+
+  it('deletes my message for everyone, and erases its text from this device', async () => {
+    const id = await store.ensureDm(person(peer.id));
+    await store.sendChat(id, 'stays');
+    const msg = await store.sendChat(id, 'topsecret');
+    await store.deleteForAll(await row(msg));
+    expect(await row(msg)).toMatchObject({ gone: 'all', text: '', unread: 0 });
+    const saved = (await db.updates.where('doc').equals(id).toArray()).map((u) => Buffer.from(u.u).toString('latin1')).join();
+    expect(saved).toContain('stays');
+    expect(saved).not.toContain('topsecret');
+    expect((await db.convs.get(id))!.lastText).toBe('This message was deleted');
+
+    // A device that never saw the message learns only that something was deleted.
+    const all = (await store.diff(id, new Uint8Array()))!;
+    await Promise.all([db.messages.clear(), db.updates.clear(), db.convs.clear(), db.outbox.clear()]);
+    const other = new Store(me, person(me.id));
+    await other.ensureDm(person(peer.id));
+    await other.applyRemote(id, all, person(peer.id));
+    expect((await row(msg)).gone).toBe('all');
+    expect(await db.messages.count()).toBe(2);
+  });
+
+  it('lets only the author delete for everyone', async () => {
+    const id = await store.ensureDm(person(peer.id));
+    const mine = await store.sendChat(id, 'mine');
+    const [theirs, value] = incoming(id, peer, 'theirs');
+    const d = new Y.Doc();
+    Y.applyUpdate(d, (await store.diff(id, new Uint8Array()))!);
+    d.getMap('m').set(theirs, value);
+    // Three attempts on my message: a note in their name, one forged in mine, and plain removal.
+    for (const n of [note(id, mine, peer), note(id, mine, me, peer)]) {
+      d.getMap('x').set(mine, n);
+      await store.applyRemote(id, Y.encodeStateAsUpdate(d), person(peer.id));
+      expect([(await row(mine)).text, (await row(mine)).gone]).toEqual(['mine', undefined]);
+    }
+    d.getMap('m').delete(mine);
+    await store.applyRemote(id, Y.encodeStateAsUpdate(d), person(peer.id));
+    expect((await row(mine)).text).toBe('mine');
+
+    d.getMap('x').set(theirs, note(id, theirs, peer));
+    d.getMap('m').delete(theirs);
+    await store.applyRemote(id, Y.encodeStateAsUpdate(d), person(peer.id));
+    expect(await row(theirs)).toMatchObject({ gone: 'all', text: '' });
+  });
+
+  it('hides a message only for me, even one that arrives after my other device hid it', async () => {
+    const id = await store.ensureDm(person(peer.id));
+    const kept = await store.sendChat(id, 'kept');
+    const [late, value] = incoming(id, peer, 'late');
+    await store.hide(late);
+    const d = new Y.Doc();
+    d.getMap('m').set(late, value);
+    await store.applyRemote(id, Y.encodeStateAsUpdate(d), person(peer.id));
+    expect(await row(late)).toMatchObject({ gone: 'me', text: '', unread: 0 });
+    expect((await db.convs.get(id))!.lastText).toBe('kept');
+
+    await store.hide(kept);
+    expect((await row(kept)).gone).toBe('me');
+    const shared = new Y.Doc();
+    Y.applyUpdate(shared, (await store.diff(id, new Uint8Array()))!);
+    expect(shared.getMap('m').size).toBe(2);
+    expect(shared.getMap('x').size).toBe(0);
+  });
+
+  it('keeps a hidden file until the person it was sent to has it', async () => {
+    const id = await store.ensureDm(person(peer.id));
+    const a = { hash: 'e'.repeat(64), name: 'e.jpg', mime: 'image/jpeg', size: 1, kind: 'image' as const };
+    await db.blobs.put({ hash: a.hash, blob: { size: 1 } as Blob });
+    const first = await store.sendChat(id, '', [a]);
+    await store.hide(first);
+    expect(await db.blobs.count()).toBe(1);
+    await store.deleteForAll(await row(first));
+    expect(await db.blobs.count()).toBe(0);
+  });
+
   it('survives a restart with the outbox intact', async () => {
     const id = await store.ensureDm(person(peer.id));
     await store.sendChat(id, 'saved');

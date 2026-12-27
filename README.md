@@ -56,6 +56,7 @@ Message marks: clock = queued, one check = sent, or held safely by the server, t
 - **Sharing a group or mail thread makes you contacts.** That lets members connect directly, even when the person who added them is offline. You can block anyone in People.
 - **A QR pairing lasts while both apps stay open.** After closing the app or losing the hotspot, scan again.
 - **Your messages live on your devices.** Clearing the browser's data erases them there. Another linked device or your recovery code brings the account back.
+- **Press and hold a message** (or right-click it) to react, reply, forward, copy or delete it. *Delete for me* clears it from your own devices. *Delete for everyone* works on messages you sent, and takes effect on each device when it next connects. It can't undo what someone already read or saved.
 - Files are limited to 25 MB each. People > *Settings* > *Storage* shows the space used and deletes old photos and files from that device. It warns you about files you sent that someone may not have received yet.
 
 ## The server

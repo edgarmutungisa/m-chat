@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { ArrowLeft, LogOut, MessageCircle, Mic, Paperclip, Reply, SendHorizontal, SmilePlus, Trash2, UserPlus, Users, X } from 'lucide-react';
+import { ArrowLeft, Ban, Forward, LogOut, MessageCircle, Mic, Paperclip, SendHorizontal, SmilePlus, Trash2, UserPlus, Users, X } from 'lucide-react';
 import { db } from '../lib/db';
 import { compressImage, formatDuration, MAX_FILE, record, type Recording } from '../lib/media';
 import type { Attachment, Conv, MessageRow, Person } from '../lib/types';
 import { store, toast, useNet } from '../core/app';
 import { preview } from '../core/store';
 import { AttachmentView, Avatar, clock, Empty, go, Modal, PeoplePicker, Ticks, useNames, when } from './bits';
+import { ForwardDialog, MessageMenu, useHold } from './MessageMenu';
 
 const PAGE = 80;
-const EMOJI = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 
 export async function attach(files: FileList | null): Promise<Attachment[]> {
   const out: Attachment[] = [];
@@ -111,11 +111,14 @@ function GroupDialog({ onClose, conv }: { onClose: () => void; conv?: Conv }) {
 function ChatView({ id }: { id: string }) {
   const conv = useLiveQuery(() => db.convs.get(id), [id]);
   const [limit, setLimit] = useState(PAGE);
-  const messages = useLiveQuery(
+  const rows = useLiveQuery(
     () => db.messages.where('[doc+at]').between([id, 0], [id, Infinity]).reverse().limit(limit).toArray().then((r) => r.reverse()),
     [id, limit],
   );
+  const messages = useMemo(() => rows?.filter((m) => m.gone !== 'me'), [rows]);
   const [reply, setReply] = useState<MessageRow>();
+  const [menu, setMenu] = useState<{ m: MessageRow; at: DOMRect }>();
+  const [forwarding, setForwarding] = useState<MessageRow>();
   const [adding, setAdding] = useState(false);
   const names = useNames(conv?.people);
   const { peers, server } = useNet();
@@ -161,7 +164,7 @@ function ChatView({ id }: { id: string }) {
         )}
       </div>
       <div className="flex-1 overflow-auto px-3 py-4" data-testid="messages">
-        {messages && messages.length >= limit && (
+        {rows && rows.length >= limit && (
           <button className="btn-soft mx-auto mb-3 flex" onClick={() => setLimit(limit + PAGE)}>Show earlier messages</button>
         )}
         {messages?.map((m, i) => {
@@ -171,28 +174,34 @@ function ChatView({ id }: { id: string }) {
             <div key={m.id}>
               {newDay && <p className="my-3 text-center text-sm font-medium text-muted">{new Date(m.at).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' })}</p>}
               <Bubble m={m} author={group && !m.mine && prev?.by !== m.by ? names(m.by) : ''} names={names}
-                quoted={m.reply ? byId.get(m.reply) : undefined} onReply={() => setReply(m)} />
+                quoted={m.reply ? byId.get(m.reply) : undefined} active={menu?.m.id === m.id} onMenu={(at) => setMenu({ m, at })} />
             </div>
           );
         })}
         <div ref={end} />
       </div>
       <Composer id={id} reply={reply} replyName={reply ? names(reply.by) : ''} clearReply={() => setReply(undefined)} />
+      {menu && <MessageMenu key={menu.m.id} m={menu.m} at={menu.at} onReply={() => setReply(menu.m)} onForward={() => setForwarding(menu.m)} onClose={() => setMenu(undefined)} />}
+      {forwarding && <ForwardDialog m={forwarding} onClose={() => setForwarding(undefined)} />}
       {adding && <GroupDialog conv={conv} onClose={() => setAdding(false)} />}
     </>
   );
 }
 
-function Bubble({ m, author, quoted, names, onReply }: {
-  m: MessageRow; author: string; quoted?: MessageRow; names: (id: string) => string; onReply: () => void;
+function Bubble({ m, author, quoted, names, active, onMenu }: {
+  m: MessageRow; author: string; quoted?: MessageRow; names: (id: string) => string; active: boolean; onMenu: (at: DOMRect) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const open = () => onMenu(box.current!.getBoundingClientRect());
+  const hold = useHold(open);
   const counts = Object.entries(m.reactions).reduce<Record<string, string[]>>((o, [who, e]) => ({ ...o, [e]: [...(o[e] ?? []), names(who)] }), {});
   return (
     <div className={`group mb-1.5 flex flex-col ${m.mine ? 'items-end' : 'items-start'}`} data-msg={m.id}>
       <div className={`flex max-w-[88%] items-center gap-1 md:max-w-[70%] ${m.mine ? 'flex-row-reverse' : ''}`}>
-        <div className={`min-w-0 rounded-2xl px-3 py-2 shadow-xs ${m.mine ? 'rounded-br-md bg-mine' : 'rounded-bl-md bg-theirs'}`}>
+        <div ref={box} {...hold} className={`bubble min-w-0 rounded-2xl px-3 py-2 shadow-xs ${m.mine ? 'rounded-br-md bg-mine' : 'rounded-bl-md bg-theirs'} ${active ? 'outline-2 outline-accent' : ''}`}>
           {author && <p className="text-sm font-bold">{author}</p>}
+          {m.fwd && !m.gone && <p className="flex items-center gap-1 text-xs text-muted italic"><Forward size={14} aria-hidden /> Forwarded</p>}
+          {m.gone && <p className="flex items-center gap-1.5 text-muted italic"><Ban size={16} aria-hidden /> {m.mine ? 'You deleted this message' : 'This message was deleted'}</p>}
           {m.reply && (
             <p className="mb-1 truncate rounded-lg bg-current/8 px-2 py-1 text-sm">
               {quoted ? <><b>{names(quoted.by)}</b> {preview(quoted)}</> : 'Earlier message'}
@@ -200,18 +209,10 @@ function Bubble({ m, author, quoted, names, onReply }: {
           )}
           {m.att.map((a) => <div key={a.hash} className="mb-1"><AttachmentView a={a} /></div>)}
           {m.text && <p className="break-words whitespace-pre-wrap">{m.text}</p>}
-          <p className="mt-0.5 flex items-center justify-end gap-1 text-xs text-muted">{clock(m.at)}{!!m.mine && <Ticks status={m.status} />}</p>
+          <p className="mt-0.5 flex items-center justify-end gap-1 text-xs text-muted">{clock(m.at)}{!!m.mine && !m.gone && <Ticks status={m.status} />}</p>
         </div>
-        <button className="icon-btn size-9 text-muted md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100" aria-label="React or reply" aria-expanded={open} onClick={() => setOpen(!open)}><SmilePlus size={18} /></button>
+        <button className="icon-btn size-9 text-muted md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100" aria-label="Message options" aria-haspopup="dialog" onClick={open}><SmilePlus size={18} /></button>
       </div>
-      {open && (
-        <div className="rise mt-1 flex items-center rounded-full border border-line bg-panel px-1 shadow-md">
-          {EMOJI.map((e) => (
-            <button key={e} className="icon-btn size-10 text-xl" aria-label={`React ${e}`} onClick={() => (void store.react(m.doc, m.id, e), setOpen(false))}>{e}</button>
-          ))}
-          <button className="icon-btn size-10" aria-label="Reply" onClick={() => (onReply(), setOpen(false))}><Reply size={18} /></button>
-        </div>
-      )}
       {Object.keys(counts).length > 0 && (
         <div className="-mt-1 flex gap-1 px-2">
           {Object.entries(counts).map(([e, who]) => (

@@ -91,6 +91,11 @@ dialog {
   max-height: 100dvh;
 }
 dialog::backdrop { background: rgb(8 20 32 / 0.55); }
+dialog.menu::backdrop { background: rgb(8 20 32 / 0.25); }
+/* Pressing and holding a message opens its menu instead of selecting the text. */
+@media (pointer: coarse) {
+  .bubble { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+}
 
 @media (prefers-reduced-motion: no-preference) {
   @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
